@@ -1,6 +1,11 @@
 # Large on-device ASR model weights (downloaded via scripts/download_model.sh)
 app/src/main/assets/cohere-nano/*.onnx
 app/src/main/assets/cohere-nano/*.onnx.data
+app/src/main/assets/cohere-nano/*.data
+app/src/main/assets/cohere-nano/tokens.txt
+
+# Native sherpa-onnx libraries built from source in CI
+app/src/main/jniLibs/
 
 # Built application files
 *.apk

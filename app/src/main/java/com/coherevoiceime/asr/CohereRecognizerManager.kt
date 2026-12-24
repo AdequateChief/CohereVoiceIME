@@ -18,6 +18,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 data class ModelAvailability(
     val isReady: Boolean,
@@ -32,23 +35,28 @@ data class TranscriptionResult(
 )
 
 /**
- * Manages the on-device sherpa-onnx Cohere Transcribe Nano recognizer lifecycle.
+ * Manages the on-device sherpa-onnx Cohere Transcribe 2.0 Nano recognizer lifecycle.
  *
- * Cohere Transcribe in sherpa-onnx v2.0.4 does not support Android AssetManager directly,
- * so model files are extracted from `assets/cohere-nano/` to `filesDir/cohere-nano/` and
- * loaded via real filesystem paths with `assetManager = null`.
+ * Cohere Transcribe in sherpa-onnx does not support Android AssetManager directly,
+ * so model files are extracted from `assets/cohere-nano/` to `filesDir/cohere-nano-v2/`
+ * and loaded via real filesystem paths with `assetManager = null`.
  */
 object CohereRecognizerManager {
     private const val TAG = "CohereRecognizerManager"
     private const val COPY_BUFFER_SIZE = 64 * 1024
 
     const val ASSET_MODEL_DIR = "cohere-nano"
+    const val EXTRACTED_MODEL_DIR = "cohere-nano-v2"
+    private const val LEGACY_EXTRACTED_MODEL_DIR = "cohere-nano"
+
+    private const val ENCODER_FILE = "cohere-encoder.int8.onnx"
+    private const val DECODER_FILE = "cohere-decoder.int8.onnx"
+    private const val TOKENS_FILE = "tokens.txt"
+
     val REQUIRED_FILES = listOf(
-        "encoder.onnx",
-        "encoder.onnx.data",
-        "decoder.onnx",
-        "decoder.onnx.data",
-        "tokens.txt",
+        ENCODER_FILE,
+        DECODER_FILE,
+        TOKENS_FILE,
     )
 
     private val loadMutex = Mutex()
@@ -60,7 +68,7 @@ object CohereRecognizerManager {
 
     fun checkModelAvailability(context: Context): ModelAvailability {
         val appContext = context.applicationContext
-        val modelDir = File(appContext.filesDir, ASSET_MODEL_DIR)
+        val modelDir = File(appContext.filesDir, EXTRACTED_MODEL_DIR)
 
         val filesInFilesDir = REQUIRED_FILES.filterTo(mutableSetOf()) { fileName ->
             val file = File(modelDir, fileName)
@@ -100,7 +108,13 @@ object CohereRecognizerManager {
 
             withContext(Dispatchers.IO) {
                 try {
-                    val modelDir = File(appContext.filesDir, ASSET_MODEL_DIR)
+                    val legacyDir = File(appContext.filesDir, LEGACY_EXTRACTED_MODEL_DIR)
+                    if (legacyDir.exists()) {
+                        val deleted = legacyDir.deleteRecursively()
+                        Log.i(TAG, "Cleaned up legacy model directory ${legacyDir.absolutePath}: deleted=$deleted")
+                    }
+
+                    val modelDir = File(appContext.filesDir, EXTRACTED_MODEL_DIR)
                     if (!modelDir.exists() && !modelDir.mkdirs()) {
                         return@withContext Result.failure(
                             IOException("Failed to create model directory: ${modelDir.absolutePath}"),
@@ -140,17 +154,17 @@ object CohereRecognizerManager {
                     val config = OfflineRecognizerConfig(
                         featConfig = FeatureConfig(
                             sampleRate = AudioRecorder.SAMPLE_RATE,
-                            featureDim = 80,
+                            featureDim = 128,
                         ),
                         modelConfig = OfflineModelConfig(
                             cohereTranscribe = OfflineCohereTranscribeModelConfig(
-                                encoder = File(modelDir, "encoder.onnx").absolutePath,
-                                decoder = File(modelDir, "decoder.onnx").absolutePath,
+                                encoder = File(modelDir, ENCODER_FILE).absolutePath,
+                                decoder = File(modelDir, DECODER_FILE).absolutePath,
                                 language = "en",
                                 usePunct = true,
                                 useItn = true,
                             ),
-                            tokens = File(modelDir, "tokens.txt").absolutePath,
+                            tokens = File(modelDir, TOKENS_FILE).absolutePath,
                             numThreads = 4,
                             debug = false,
                             provider = "cpu",
@@ -169,7 +183,7 @@ object CohereRecognizerManager {
                         previous?.release()
                     }
 
-                    Log.i(TAG, "Loaded Cohere Transcribe model from ${modelDir.absolutePath}")
+                    Log.i(TAG, "Loaded Cohere Transcribe 2.0 Nano model from ${modelDir.absolutePath}")
                     Result.success(Unit)
                 } catch (e: CancellationException) {
                     throw e
@@ -191,8 +205,32 @@ object CohereRecognizerManager {
         }
 
         if (samples.isEmpty()) {
+            Log.i(TAG, "Skipping transcription: 0 audio samples captured")
             return Result.success(TranscriptionResult(text = "", latencyMs = 0L))
         }
+
+        var sumSquares = 0.0
+        var peak = 0.0f
+        for (sample in samples) {
+            val absSample = abs(sample)
+            if (absSample > peak) {
+                peak = absSample
+            }
+            sumSquares += sample.toDouble() * sample.toDouble()
+        }
+        val rms = sqrt(sumSquares / samples.size)
+        val durationSec = samples.size.toDouble() / AudioRecorder.SAMPLE_RATE
+        Log.i(
+            TAG,
+            String.format(
+                Locale.US,
+                "Transcribing audio: samples=%d (%.2fs), rms=%.5f, peak=%.5f",
+                samples.size,
+                durationSec,
+                rms,
+                peak,
+            ),
+        )
 
         return inferenceMutex.withLock {
             withContext(Dispatchers.Default) {
@@ -206,6 +244,8 @@ object CohereRecognizerManager {
                                 IllegalStateException("Cohere recognizer was released before transcription"),
                             )
                         activeRecognizer.createStream().use { stream ->
+                            stream.setOption("language", "en")
+                            stream.setOption("transcript_mode", "clean")
                             stream.acceptWaveform(samples, AudioRecorder.SAMPLE_RATE)
                             activeRecognizer.decode(stream)
                             decodedText = activeRecognizer.getResult(stream).text.trim()
@@ -213,6 +253,7 @@ object CohereRecognizerManager {
                     }
 
                     val latencyMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                    Log.i(TAG, "Transcription completed in ${latencyMs}ms (${decodedText.length} chars)")
                     Result.success(TranscriptionResult(text = decodedText, latencyMs = latencyMs))
                 } catch (e: CancellationException) {
                     throw e

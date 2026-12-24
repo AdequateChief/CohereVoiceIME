@@ -25,18 +25,50 @@ jobs:
           java-version: '21'
 
       - name: Make scripts and Gradle wrapper executable
-        run: chmod +x gradlew scripts/download_sherpa.sh scripts/download_model.sh
+        run: chmod +x gradlew scripts/download_model.sh
 
-      - name: Download sherpa-onnx AAR
+      - name: Build sherpa-onnx arm64-v8a from k2-fsa/sherpa-onnx master
         run: |
-          ./scripts/download_sherpa.sh
-          test -s app/libs/sherpa-onnx-2.0.4.aar
-          ls -lh app/libs/sherpa-onnx-2.0.4.aar
+          SHERPA_DIR="${RUNNER_TEMP}/sherpa-onnx"
+          rm -rf "${SHERPA_DIR}"
+          git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git "${SHERPA_DIR}"
 
-      - name: Download Cohere Transcribe 2.0 Nano model
+          SHERPA_SHA="$(git -C "${SHERPA_DIR}" rev-parse HEAD)"
+          SHERPA_SHORT_SHA="$(git -C "${SHERPA_DIR}" rev-parse --short HEAD)"
+          echo "SHERPA_ONNX_SHA=${SHERPA_SHA}" >> "${GITHUB_ENV}"
+          echo "SHERPA_ONNX_SHORT_SHA=${SHERPA_SHORT_SHA}" >> "${GITHUB_ENV}"
+          echo "Building k2-fsa/sherpa-onnx master @ ${SHERPA_SHA}"
+
+          export ANDROID_NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [[ -z "${ANDROID_NDK}" || ! -d "${ANDROID_NDK}" ]]; then
+            echo "ERROR: Android NDK not found (ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-})" >&2
+            exit 1
+          fi
+          echo "Using ANDROID_NDK=${ANDROID_NDK}"
+
+          export BUILD_SHARED_LIBS=ON
+          export SHERPA_ONNX_ENABLE_TTS=OFF
+          export SHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF
+          export SHERPA_ONNX_ENABLE_BINARY=OFF
+          export SHERPA_ONNX_ENABLE_C_API=OFF
+          export SHERPA_ONNX_ENABLE_JNI=ON
+
+          (cd "${SHERPA_DIR}" && ./build-android-arm64-v8a.sh)
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp -fv "${SHERPA_DIR}/build-android-arm64-v8a/install/lib/libsherpa-onnx-jni.so" app/src/main/jniLibs/arm64-v8a/
+          cp -fv "${SHERPA_DIR}/build-android-arm64-v8a/install/lib/libonnxruntime.so" app/src/main/jniLibs/arm64-v8a/
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+          # Sync Kotlin API sources from the exact built sherpa-onnx master commit
+          for kt in FeatureConfig.kt HomophoneReplacerConfig.kt KaldiModelConfig.kt OfflineRecognizer.kt OfflineStream.kt QnnConfig.kt; do
+            cp -fv "${SHERPA_DIR}/sherpa-onnx/kotlin-api/${kt}" "app/src/sherpaCompileStub/java/com/k2fsa/sherpa/onnx/${kt}"
+          done
+
+      - name: Download official k2-fsa Cohere Transcribe 2.0 Nano (int8) model
         run: |
           ./scripts/download_model.sh
-          for f in encoder.onnx encoder.onnx.data decoder.onnx decoder.onnx.data tokens.txt; do
+          for f in cohere-encoder.int8.onnx cohere-decoder.int8.onnx tokens.txt; do
             test -s "app/src/main/assets/cohere-nano/$f"
           done
           ls -lh app/src/main/assets/cohere-nano/
@@ -44,10 +76,22 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Prepare APK artifact
+      - name: Prepare and verify APK artifact
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk CohereVoiceIME-debug.apk
           ls -lh CohereVoiceIME-debug.apk
+          for entry in \
+            "lib/arm64-v8a/libsherpa-onnx-jni.so" \
+            "lib/arm64-v8a/libonnxruntime.so" \
+            "assets/cohere-nano/cohere-encoder.int8.onnx" \
+            "assets/cohere-nano/cohere-decoder.int8.onnx" \
+            "assets/cohere-nano/tokens.txt"; do
+            unzip -l CohereVoiceIME-debug.apk | grep -Fq "${entry}" || {
+              echo "ERROR: Missing expected APK entry: ${entry}" >&2
+              exit 1
+            }
+          done
+          echo "Verified all required native libs and model assets in CohereVoiceIME-debug.apk"
 
       - name: Publish GitHub Release
         env:
@@ -56,4 +100,4 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest CohereVoiceIME-debug.apk \
             --title "CohereVoiceIME (Debug APK)" \
-            --notes "100% offline Android voice IME powered by Cohere Transcribe 2.0 Nano (int8) + sherpa-onnx v2.0.4. Bundled with model weights (~518 MB). Zero internet permission."
+            --notes "100% offline Android voice IME powered by official k2-fsa Cohere Transcribe 2.0 Nano (int8, \`<|clean|>\` mode) + \`k2-fsa/sherpa-onnx\` \`master\` (\`${{ env.SHERPA_ONNX_SHORT_SHA }}\`, commit \`${{ env.SHERPA_ONNX_SHA }}\`, built for \`arm64-v8a\` with ONNX Runtime 1.32.0 and NeMo fbank fix). Zero internet permission."

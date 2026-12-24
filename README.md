@@ -7,21 +7,20 @@ A strictly offline Android Voice Input Method (IME) powered by **sherpa-onnx** a
 
 ---
 
-## 1. Download Dependencies (sherpa-onnx AAR & Offline ASR Model)
+## 1. Dependencies (sherpa-onnx `master` & Official k2-fsa Offline ASR Model)
 
-Before building the APK, run both helper scripts from the project root:
+This project targets the official **Cohere Transcribe 2.0 Nano (int8)** runtime in **`k2-fsa/sherpa-onnx` `master`** (with native v2 GQA/6-token prompt support, `<|clean|>` transcript mode, NeMo fbank feature extraction, and ONNX Runtime 1.32.0):
 
-1. **Download the `sherpa-onnx` v2.0.4 Android AAR** into `app/libs/sherpa-onnx-2.0.4.aar`:
-   ```bash
-   ./scripts/download_sherpa.sh
-   ```
-
-2. **Download the 5 required model files** (`encoder.onnx`, `encoder.onnx.data`, `decoder.onnx`, `decoder.onnx.data`, and `tokens.txt`, ~518 MB total) from Hugging Face (`Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int8`) into `app/src/main/assets/cohere-nano/`:
+1. **Download the official k2-fsa model files** (`cohere-encoder.int8.onnx`, `cohere-decoder.int8.onnx`, and `tokens.txt`) from `k2-fsa/sherpa-onnx` release `asr-models` (`sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2`) into `app/src/main/assets/cohere-nano/`:
    ```bash
    ./scripts/download_model.sh
    ```
 
-> **Note:** The `.onnx` and `.onnx.data` weights are excluded from Git via `.gitignore` and bundled uncompressed inside the APK (`noCompress`). If `app/libs/` does not yet contain `sherpa-onnx-2.0.4.aar`, `app/build.gradle.kts` automatically includes the `v2.0.4` Kotlin compile stubs from `app/src/sherpaCompileStub/java/` so the project syncs in Android Studio without unresolved symbols; once `scripts/download_sherpa.sh` places the `.aar` in `app/libs/`, Gradle excludes the stub source set automatically to avoid duplicate classes (the `.aar` is required at runtime for the native `arm64-v8a` libraries).
+2. **Native `sherpa-onnx` `arm64-v8a` libraries (`libsherpa-onnx-jni.so` & `libonnxruntime.so`)**:
+   - GitHub Actions (`.github/workflows/build-apk.yml`) automatically builds `k2-fsa/sherpa-onnx` `master` for `arm64-v8a` using `build-android-arm64-v8a.sh`, bundles the `.so` files in `app/src/main/jniLibs/arm64-v8a/`, and publishes `CohereVoiceIME-debug.apk` to the `latest` GitHub Release.
+   - For local builds, clone `k2-fsa/sherpa-onnx` (`master`), run `./build-android-arm64-v8a.sh` with `ANDROID_NDK` set, and copy `build-android-arm64-v8a/install/lib/libsherpa-onnx-jni.so` and `libonnxruntime.so` into `app/src/main/jniLibs/arm64-v8a/`.
+
+> **Note:** The `.onnx` weights and native `.so` libraries are excluded from Git via `.gitignore` and bundled in the APK (`noCompress` for `.onnx`/`.txt`). The matching `k2-fsa/sherpa-onnx` `master` Kotlin API sources live in `app/src/sherpaCompileStub/java/com/k2fsa/sherpa/onnx/` and are automatically compiled when no `.aar` is present in `app/libs/`.
 
 ---
 
