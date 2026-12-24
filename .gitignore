@@ -1,0 +1,46 @@
+# Large on-device ASR model weights (downloaded via scripts/download_model.sh)
+app/src/main/assets/cohere-nano/*.onnx
+app/src/main/assets/cohere-nano/*.onnx.data
+
+# Built application files
+*.apk
+*.aar
+!app/libs/*.aar
+*.ap_
+*.aab
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+release/
+
+# Gradle files
+.gradle/
+build/
+app/build/
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Android Studio / IntelliJ IDEA
+*.iml
+.idea/
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Keystore files
+*.jks
+*.keystore
+
+# macOS / OS files
+.DS_Store
+Thumbs.db

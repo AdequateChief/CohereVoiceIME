@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cohere Voice IME</string>
+    <string name="ime_service_label">Cohere Voice Input</string>
+    <string name="ime_subtype_label">Cohere Offline Voice (English)</string>
+</resources>
