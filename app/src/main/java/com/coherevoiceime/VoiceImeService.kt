@@ -17,6 +17,7 @@ import android.graphics.drawable.RippleDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -93,8 +94,14 @@ class VoiceImeService : InputMethodService() {
     private lateinit var clearButton: TextView
     private lateinit var keyboardButton: TextView
 
+    private lateinit var floatingOverlay: FloatingListeningOverlay
+
     override fun onCreate() {
         super.onCreate()
+        floatingOverlay = FloatingListeningOverlay(
+            context = this,
+            onDismissClicked = { onFloatingOverlayDismissed() },
+        )
         if (!screenOffReceiverRegistered) {
             ContextCompat.registerReceiver(
                 this,
@@ -324,6 +331,7 @@ class VoiceImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         cancelGraceTimer()
+        hideFloatingOverlay()
 
         val incomingPackage = info?.packageName
 
@@ -378,17 +386,35 @@ class VoiceImeService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
 
-        // Detach UI observers while keyboard window is hidden.
-        elapsedObserverJob?.cancel()
-        elapsedObserverJob = null
-        amplitudeObserverJob?.cancel()
-        amplitudeObserverJob = null
-
-        // Continuous scroll-safe listening: if recording is live, keep mic & background
-        // transcription running across keyboard hides (e.g. scrolling up to read chat),
-        // guarded by a 45-second grace timer so the mic never stays open forever.
-        if (audioRecorder.isRecording.value && activePipeline != null && !finishingSession.get()) {
+        // Continuous scroll-safe listening: if recording is live, immediately attach the
+        // non-focusable floating listening bar BEFORE the IME window finishes hiding so the
+        // process never drops to 0 visible windows on Android 14/15, keeping AudioRecord
+        // unmuted and satisfying Android 15's visible-overlay FGS exemption.
+        val livePipeline = activePipeline
+        if (audioRecorder.isRecording.value && livePipeline != null && !finishingSession.get()) {
+            val overlayShown = if (Settings.canDrawOverlays(this)) {
+                showFloatingOverlay(livePipeline)
+            } else {
+                false
+            }
+            if (overlayShown) {
+                MicForegroundService.start(applicationContext)
+                if (elapsedObserverJob?.isActive != true || amplitudeObserverJob?.isActive != true) {
+                    startFlowObservers()
+                }
+            } else {
+                elapsedObserverJob?.cancel()
+                elapsedObserverJob = null
+                amplitudeObserverJob?.cancel()
+                amplitudeObserverJob = null
+            }
             startGraceTimer()
+        } else {
+            hideFloatingOverlay()
+            elapsedObserverJob?.cancel()
+            elapsedObserverJob = null
+            amplitudeObserverJob?.cancel()
+            amplitudeObserverJob = null
         }
     }
 
@@ -402,6 +428,7 @@ class VoiceImeService : InputMethodService() {
             screenOffReceiverRegistered = false
         }
         cancelGraceTimer()
+        hideFloatingOverlay()
         stopActiveJobsAndRecording(clearDraft = true)
         MicForegroundService.stop(applicationContext)
         serviceScope.cancel()
@@ -444,7 +471,7 @@ class VoiceImeService : InputMethodService() {
             },
             onChunkReady = { chunk ->
                 pipeline.enqueue(chunk)
-                rootView?.post {
+                serviceScope.launch {
                     if (activePipeline === pipeline && !finishingSession.get()) {
                         updatePartStatusPill(pipeline)
                     }
@@ -464,6 +491,7 @@ class VoiceImeService : InputMethodService() {
 
     private fun handleScreenOff() {
         cancelGraceTimer()
+        hideFloatingOverlay()
         elapsedObserverJob?.cancel()
         elapsedObserverJob = null
         amplitudeObserverJob?.cancel()
@@ -484,6 +512,11 @@ class VoiceImeService : InputMethodService() {
         graceTimerJob = serviceScope.launch {
             delay(GRACE_TIMEOUT_MS)
             if (finishingSession.get()) return@launch
+            hideFloatingOverlay()
+            elapsedObserverJob?.cancel()
+            elapsedObserverJob = null
+            amplitudeObserverJob?.cancel()
+            amplitudeObserverJob = null
             val pipeline = activePipeline ?: return@launch
             if (!audioRecorder.isRecording.value) {
                 MicForegroundService.stop(applicationContext)
@@ -593,14 +626,40 @@ class VoiceImeService : InputMethodService() {
                 if (::timerText.isInitialized) {
                     timerText.text = formatElapsed(seconds)
                 }
+                if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                    floatingOverlay.updateElapsed(seconds)
+                }
             }
         }
 
         amplitudeObserverJob = serviceScope.launch {
             audioRecorder.amplitude.collectLatest { level ->
                 updateAmplitudeVisuals(level)
+                if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                    floatingOverlay.updateAmplitude(level)
+                }
             }
         }
+    }
+
+    private fun showFloatingOverlay(pipeline: ChunkPipeline): Boolean {
+        if (!::floatingOverlay.isInitialized) return false
+        return floatingOverlay.show(
+            elapsedSeconds = audioRecorder.elapsedSeconds.value,
+            inFlightChunks = pipeline.inFlightChunks.get(),
+            completedChunks = pipeline.completedChunks.get(),
+        )
+    }
+
+    private fun hideFloatingOverlay() {
+        if (::floatingOverlay.isInitialized) {
+            floatingOverlay.hide()
+        }
+    }
+
+    private fun onFloatingOverlayDismissed() {
+        cancelGraceTimer()
+        stopActiveJobsAndRecording(clearDraft = true)
     }
 
     private fun onClearClicked() {
@@ -628,6 +687,7 @@ class VoiceImeService : InputMethodService() {
         if (!finishingSession.compareAndSet(false, true)) return
 
         cancelGraceTimer()
+        hideFloatingOverlay()
         clearPendingDraft()
         elapsedObserverJob?.cancel()
         elapsedObserverJob = null
@@ -711,6 +771,7 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun stopActiveJobsAndRecording(clearDraft: Boolean) {
+        hideFloatingOverlay()
         elapsedObserverJob?.cancel()
         elapsedObserverJob = null
         amplitudeObserverJob?.cancel()
@@ -818,9 +879,14 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun updatePartStatusPill(pipeline: ChunkPipeline) {
-        if (!::partStatusPill.isInitialized) return
         val inFlight = pipeline.inFlightChunks.get()
         val savedCount = pipeline.completedChunks.get()
+
+        if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+            floatingOverlay.updatePartStatus(inFlight, savedCount)
+        }
+
+        if (!::partStatusPill.isInitialized) return
 
         when {
             inFlight > 0 -> {
@@ -949,105 +1015,6 @@ class VoiceImeService : InputMethodService() {
         return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
     }
 
-    /**
-     * Custom 19-bar glowing reactive waveform view responding to live microphone amplitude.
-     */
-    private class WaveformView(context: Context) : View(context) {
-        private val barCount = 19
-        private val barLevels = FloatArray(barCount) { MIN_LEVEL }
-        private val rect = RectF()
-        private val glowRect = RectF()
-        private var phase = 0f
-
-        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-
-        fun reset() {
-            for (i in 0 until barCount) {
-                barLevels[i] = MIN_LEVEL
-            }
-            phase = 0f
-            invalidate()
-        }
-
-        fun pushAmplitude(amplitude: Float) {
-            val boosted = sqrt((amplitude * 3.5f).coerceIn(0f, 1f))
-            phase += 0.55f
-            val center = (barCount - 1) / 2f
-
-            for (i in 0 until barCount) {
-                val distNorm = abs(i - center) / center
-                // Smooth bell-curve envelope so center bars rise taller than edges
-                val envelope = 1f - (distNorm * distNorm * 0.65f)
-                val wave = 0.72f + 0.28f * sin(phase + i * 0.75f)
-                val target = max(MIN_LEVEL, boosted * envelope * wave)
-                // Fast attack, smooth decay
-                val current = barLevels[i]
-                barLevels[i] = if (target > current) {
-                    current + (target - current) * 0.65f
-                } else {
-                    current + (target - current) * 0.28f
-                }
-            }
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-
-            val barSpacing = w / (barCount * 2f)
-            val barWidth = (barSpacing * 0.92f).coerceAtLeast(3f)
-            val totalSpan = barCount * barWidth + (barCount - 1) * barSpacing
-            val startX = (w - totalSpan) / 2f
-            val centerY = h / 2f
-            val cornerRadius = barWidth / 2f
-            val glowExpand = barWidth * 0.45f
-
-            for (i in 0 until barCount) {
-                val level = barLevels[i].coerceIn(MIN_LEVEL, 1f)
-                val t = ((level - MIN_LEVEL) / (1f - MIN_LEVEL)).coerceIn(0f, 1f)
-                val barColor = if (t <= 0.5f) {
-                    ColorUtils.blendARGB(COLOR_WAVEFORM_IDLE, COLOR_WAVEFORM_MID, t * 2f)
-                } else {
-                    ColorUtils.blendARGB(COLOR_WAVEFORM_MID, COLOR_WAVEFORM_PEAK, (t - 0.5f) * 2f)
-                }
-
-                val barHeight = (h * (0.14f + 0.82f * level)).coerceAtLeast(barWidth)
-                val left = startX + i * (barWidth + barSpacing)
-                val top = centerY - barHeight / 2f
-                rect.set(left, top, left + barWidth, top + barHeight)
-
-                if (t > 0.08f) {
-                    val glowAlpha = (t * 78f).toInt().coerceIn(0, 78)
-                    glowPaint.color = ColorUtils.setAlphaComponent(barColor, glowAlpha)
-                    glowRect.set(
-                        rect.left - glowExpand,
-                        (rect.top - glowExpand).coerceAtLeast(0f),
-                        rect.right + glowExpand,
-                        (rect.bottom + glowExpand).coerceAtMost(h),
-                    )
-                    val glowRadius = (glowRect.width() / 2f).coerceAtLeast(cornerRadius)
-                    canvas.drawRoundRect(glowRect, glowRadius, glowRadius, glowPaint)
-                }
-
-                val barAlpha = (195 + (t * 60f).toInt()).coerceIn(195, 255)
-                barPaint.color = ColorUtils.setAlphaComponent(barColor, barAlpha)
-                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, barPaint)
-            }
-        }
-
-        companion object {
-            private const val MIN_LEVEL = 0.06f
-        }
-    }
-
     private class ChunkPipeline(seededParts: List<String> = emptyList()) {
         val channel = Channel<FloatArray>(Channel.UNLIMITED)
         val enqueuedChunks = AtomicInteger(0)
@@ -1093,9 +1060,6 @@ class VoiceImeService : InputMethodService() {
 
         private const val COLOR_LIVE_DOT_IDLE = 0xFF2D6A56.toInt()
         private const val COLOR_LIVE_DOT_ACTIVE = 0xFF34D399.toInt()
-        private const val COLOR_WAVEFORM_IDLE = 0xFF3D4A5C.toInt()
-        private const val COLOR_WAVEFORM_MID = 0xFF38BDF8.toInt()
-        private const val COLOR_WAVEFORM_PEAK = 0xFF34D399.toInt()
 
         private const val COLOR_PILL_ACTIVE_BG = 0xFF172B4D.toInt()
         private const val COLOR_PILL_ACTIVE_BORDER = 0xFF2563EB.toInt()
@@ -1106,5 +1070,110 @@ class VoiceImeService : InputMethodService() {
         private const val COLOR_TEXT_PRIMARY = 0xFFF1F5F9.toInt()
         private const val COLOR_TEXT_SECONDARY = 0xFF94A3B8.toInt()
         private const val COLOR_TEXT_MUTED = 0xFF64748B.toInt()
+    }
+}
+
+/**
+ * Custom glowing reactive waveform view responding to live microphone amplitude.
+ * Used in both VoiceImeService (19 bars) and FloatingListeningOverlay (compact 13 bars).
+ */
+internal class WaveformView(
+    context: Context,
+    private val barCount: Int = 19,
+) : View(context) {
+    private val barLevels = FloatArray(barCount) { MIN_LEVEL }
+    private val rect = RectF()
+    private val glowRect = RectF()
+    private var phase = 0f
+
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    fun reset() {
+        for (i in 0 until barCount) {
+            barLevels[i] = MIN_LEVEL
+        }
+        phase = 0f
+        invalidate()
+    }
+
+    fun pushAmplitude(amplitude: Float) {
+        val boosted = sqrt((amplitude * 3.5f).coerceIn(0f, 1f))
+        phase += 0.55f
+        val center = (barCount - 1) / 2f
+
+        for (i in 0 until barCount) {
+            val distNorm = if (center > 0f) abs(i - center) / center else 0f
+            // Smooth bell-curve envelope so center bars rise taller than edges
+            val envelope = 1f - (distNorm * distNorm * 0.65f)
+            val wave = 0.72f + 0.28f * sin(phase + i * 0.75f)
+            val target = max(MIN_LEVEL, boosted * envelope * wave)
+            // Fast attack, smooth decay
+            val current = barLevels[i]
+            barLevels[i] = if (target > current) {
+                current + (target - current) * 0.65f
+            } else {
+                current + (target - current) * 0.28f
+            }
+        }
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val barSpacing = w / (barCount * 2f)
+        val barWidth = (barSpacing * 0.92f).coerceAtLeast(3f)
+        val totalSpan = barCount * barWidth + (barCount - 1) * barSpacing
+        val startX = (w - totalSpan) / 2f
+        val centerY = h / 2f
+        val cornerRadius = barWidth / 2f
+        val glowExpand = barWidth * 0.45f
+
+        for (i in 0 until barCount) {
+            val level = barLevels[i].coerceIn(MIN_LEVEL, 1f)
+            val t = ((level - MIN_LEVEL) / (1f - MIN_LEVEL)).coerceIn(0f, 1f)
+            val barColor = if (t <= 0.5f) {
+                ColorUtils.blendARGB(COLOR_WAVEFORM_IDLE, COLOR_WAVEFORM_MID, t * 2f)
+            } else {
+                ColorUtils.blendARGB(COLOR_WAVEFORM_MID, COLOR_WAVEFORM_PEAK, (t - 0.5f) * 2f)
+            }
+
+            val barHeight = (h * (0.14f + 0.82f * level)).coerceAtLeast(barWidth)
+            val left = startX + i * (barWidth + barSpacing)
+            val top = centerY - barHeight / 2f
+            rect.set(left, top, left + barWidth, top + barHeight)
+
+            if (t > 0.08f) {
+                val glowAlpha = (t * 78f).toInt().coerceIn(0, 78)
+                glowPaint.color = ColorUtils.setAlphaComponent(barColor, glowAlpha)
+                glowRect.set(
+                    rect.left - glowExpand,
+                    (rect.top - glowExpand).coerceAtLeast(0f),
+                    rect.right + glowExpand,
+                    (rect.bottom + glowExpand).coerceAtMost(h),
+                )
+                val glowRadius = (glowRect.width() / 2f).coerceAtLeast(cornerRadius)
+                canvas.drawRoundRect(glowRect, glowRadius, glowRadius, glowPaint)
+            }
+
+            val barAlpha = (195 + (t * 60f).toInt()).coerceIn(195, 255)
+            barPaint.color = ColorUtils.setAlphaComponent(barColor, barAlpha)
+            canvas.drawRoundRect(rect, cornerRadius, cornerRadius, barPaint)
+        }
+    }
+
+    companion object {
+        private const val MIN_LEVEL = 0.06f
+        private const val COLOR_WAVEFORM_IDLE = 0xFF3D4A5C.toInt()
+        private const val COLOR_WAVEFORM_MID = 0xFF38BDF8.toInt()
+        private const val COLOR_WAVEFORM_PEAK = 0xFF34D399.toInt()
     }
 }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -37,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Refresh
@@ -141,6 +143,7 @@ private fun CohereVoiceSetupScreen() {
     val amplitude by audioRecorder.amplitude.collectAsState()
 
     var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var permissionRequestedOnce by remember { mutableStateOf(false) }
 
     var modelAvailability by remember {
@@ -351,6 +354,7 @@ private fun CohereVoiceSetupScreen() {
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasMicPermission = hasRecordAudioPermission(context)
+                    hasOverlayPermission = Settings.canDrawOverlays(context)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (audioRecorder.isRecording.value) {
@@ -404,6 +408,23 @@ private fun CohereVoiceSetupScreen() {
                 isModelLoading = isModelLoading,
                 modelLoadError = modelLoadError,
                 onRefreshModel = { refreshModelStatus() },
+                hasOverlayPermission = hasOverlayPermission,
+                onEnableOverlayPermission = {
+                    val packageIntent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}"),
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        context.startActivity(packageIntent)
+                    } catch (_: Exception) {
+                        val fallbackIntent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(fallbackIntent)
+                    }
+                },
             )
 
             // Tap-to-Talk Test Card
@@ -483,6 +504,8 @@ private fun SetupStatusCard(
     isModelLoading: Boolean,
     modelLoadError: String?,
     onRefreshModel: () -> Unit,
+    hasOverlayPermission: Boolean,
+    onEnableOverlayPermission: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -651,6 +674,59 @@ private fun SetupStatusCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Scroll-Safe Floating Bar (SYSTEM_ALERT_WINDOW) row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = if (hasOverlayPermission) {
+                            Icons.Rounded.CheckCircle
+                        } else {
+                            Icons.Rounded.Info
+                        },
+                        contentDescription = null,
+                        tint = if (hasOverlayPermission) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column {
+                        Text(
+                            text = "Scroll-Safe Floating Bar",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (hasOverlayPermission) {
+                                "Enabled (keeps mic live while scrolling)"
+                            } else {
+                                "Allow display over other apps to keep mic live while scrolling"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (!hasOverlayPermission) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = onEnableOverlayPermission,
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Enable")
+                    }
                 }
             }
         }
