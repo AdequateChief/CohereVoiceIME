@@ -68,6 +68,9 @@ class VoiceImeService : InputMethodService() {
     private var pendingDraftPackageName: String? = null
     private var pendingDraftTimestampMs: Long = 0L
 
+    @Volatile
+    private var lastSpeechTimestampMs: Long = 0L
+
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -100,7 +103,8 @@ class VoiceImeService : InputMethodService() {
         super.onCreate()
         floatingOverlay = FloatingListeningOverlay(
             context = this,
-            onDismissClicked = { onFloatingOverlayDismissed() },
+            onFinishClicked = { onFinishRequested() },
+            onDismissClicked = { onDismissRequested() },
         )
         if (!screenOffReceiverRegistered) {
             ContextCompat.registerReceiver(
@@ -387,11 +391,12 @@ class VoiceImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
 
         // Continuous scroll-safe listening: if recording is live, immediately attach the
-        // non-focusable floating listening bar BEFORE the IME window finishes hiding so the
-        // process never drops to 0 visible windows on Android 14/15, keeping AudioRecord
-        // unmuted and satisfying Android 15's visible-overlay FGS exemption.
+        // non-focusable floating orb BEFORE the IME window finishes hiding so the process
+        // never drops to 0 visible windows on Android 14/15, keeping AudioRecord unmuted
+        // and satisfying Android 15's visible-overlay FGS exemption.
         val livePipeline = activePipeline
         if (audioRecorder.isRecording.value && livePipeline != null && !finishingSession.get()) {
+            lastSpeechTimestampMs = SystemClock.elapsedRealtime()
             val overlayShown = if (Settings.canDrawOverlays(this)) {
                 showFloatingOverlay(livePipeline)
             } else {
@@ -399,14 +404,9 @@ class VoiceImeService : InputMethodService() {
             }
             if (overlayShown) {
                 MicForegroundService.start(applicationContext)
-                if (elapsedObserverJob?.isActive != true || amplitudeObserverJob?.isActive != true) {
-                    startFlowObservers()
-                }
-            } else {
-                elapsedObserverJob?.cancel()
-                elapsedObserverJob = null
-                amplitudeObserverJob?.cancel()
-                amplitudeObserverJob = null
+            }
+            if (elapsedObserverJob?.isActive != true || amplitudeObserverJob?.isActive != true) {
+                startFlowObservers()
             }
             startGraceTimer()
         } else {
@@ -437,6 +437,7 @@ class VoiceImeService : InputMethodService() {
 
     private fun startFreshListeningSession() {
         stopActiveJobsAndRecording(clearDraft = false)
+        lastSpeechTimestampMs = SystemClock.elapsedRealtime()
 
         // Pre-warm ASR and punctuation models in the background while the user speaks.
         preloadJob = serviceScope.launch {
@@ -470,6 +471,7 @@ class VoiceImeService : InputMethodService() {
                 rootView?.post { performCrispHaptic() }
             },
             onChunkReady = { chunk ->
+                lastSpeechTimestampMs = SystemClock.elapsedRealtime()
                 pipeline.enqueue(chunk)
                 serviceScope.launch {
                     if (activePipeline === pipeline && !finishingSession.get()) {
@@ -509,8 +511,21 @@ class VoiceImeService : InputMethodService() {
 
     private fun startGraceTimer() {
         cancelGraceTimer()
+        lastSpeechTimestampMs = SystemClock.elapsedRealtime()
         graceTimerJob = serviceScope.launch {
-            delay(GRACE_TIMEOUT_MS)
+            while (true) {
+                delay(GRACE_POLL_INTERVAL_MS)
+                if (finishingSession.get()) return@launch
+                if (!audioRecorder.isRecording.value) {
+                    hideFloatingOverlay()
+                    MicForegroundService.stop(applicationContext)
+                    return@launch
+                }
+                val silentMs = SystemClock.elapsedRealtime() - lastSpeechTimestampMs
+                if (silentMs >= GRACE_TIMEOUT_MS) {
+                    break
+                }
+            }
             if (finishingSession.get()) return@launch
             hideFloatingOverlay()
             elapsedObserverJob?.cancel()
@@ -634,6 +649,9 @@ class VoiceImeService : InputMethodService() {
 
         amplitudeObserverJob = serviceScope.launch {
             audioRecorder.amplitude.collectLatest { level ->
+                if (level >= SPEECH_ACTIVITY_THRESHOLD) {
+                    lastSpeechTimestampMs = SystemClock.elapsedRealtime()
+                }
                 updateAmplitudeVisuals(level)
                 if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
                     floatingOverlay.updateAmplitude(level)
@@ -657,7 +675,24 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
-    private fun onFloatingOverlayDismissed() {
+    private fun onFinishRequested() {
+        if (currentInputConnection != null) {
+            onFinishCanvasClicked()
+        } else {
+            // Host chat app unfocused the text box while scrolled: keep the live session intact,
+            // collapse the action pill, try popping the voice panel back up, and show a brief
+            // "Tap text box" hint if still hidden so zero dictation is ever lost.
+            if (::floatingOverlay.isInitialized) {
+                floatingOverlay.collapse()
+            }
+            requestShowSelf(0)
+            if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                floatingOverlay.showTapTextBoxHint()
+            }
+        }
+    }
+
+    private fun onDismissRequested() {
         cancelGraceTimer()
         stopActiveJobsAndRecording(clearDraft = true)
     }
@@ -695,6 +730,7 @@ class VoiceImeService : InputMethodService() {
         amplitudeObserverJob = null
 
         val pipeline = activePipeline
+        val savedPackage = activePackageName
         val tailSamples = audioRecorder.stopRecording()
         MicForegroundService.stop(applicationContext)
 
@@ -730,8 +766,15 @@ class VoiceImeService : InputMethodService() {
                 pipeline.consumerJob?.join()
                 val stitched = SeamPunctuator.stitch(applicationContext, pipeline.transcriptParts)
                 if (stitched.isNotEmpty()) {
-                    commitWithSmartLeadingSpace(stitched)
-                    returnToPreviousIme()
+                    val committed = commitWithSmartLeadingSpace(stitched)
+                    if (committed) {
+                        returnToPreviousIme()
+                    } else if (pipeline.transcriptParts.isNotEmpty()) {
+                        pendingDraftParts.clear()
+                        pendingDraftParts.addAll(pipeline.transcriptParts)
+                        pendingDraftPackageName = savedPackage
+                        pendingDraftTimestampMs = SystemClock.elapsedRealtime()
+                    }
                 } else if (pipeline.lastError != null) {
                     showErrorState(
                         pipeline.lastError?.message ?: "Transcription failed.",
@@ -748,8 +791,8 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
-    private fun commitWithSmartLeadingSpace(transcript: String) {
-        val ic = currentInputConnection ?: return
+    private fun commitWithSmartLeadingSpace(transcript: String): Boolean {
+        val ic = currentInputConnection ?: return false
         val before = ic.getTextBeforeCursor(1, 0)
         val needsLeadingSpace = !before.isNullOrEmpty() && run {
             val prevChar = before[before.length - 1]
@@ -758,6 +801,7 @@ class VoiceImeService : InputMethodService() {
         }
         val textToCommit = if (needsLeadingSpace) " $transcript" else transcript
         ic.commitText(textToCommit, 1)
+        return true
     }
 
     private fun performCrispHaptic() {
@@ -1045,6 +1089,8 @@ class VoiceImeService : InputMethodService() {
     companion object {
         private const val MIN_TAIL_SECONDS = 0.25f
         private const val GRACE_TIMEOUT_MS = 45_000L
+        private const val GRACE_POLL_INTERVAL_MS = 1_000L
+        private const val SPEECH_ACTIVITY_THRESHOLD = 0.015f
         private const val DRAFT_TTL_MS = 120_000L
 
         private val NO_SPACE_AFTER_CHARS = charArrayOf(
