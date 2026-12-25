@@ -9,6 +9,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -24,29 +25,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class VoiceImeService : InputMethodService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioRecorder = AudioRecorder()
-    private val transcriptionInFlight = AtomicBoolean(false)
+    private val finishingSession = AtomicBoolean(false)
 
     private var elapsedObserverJob: Job? = null
     private var amplitudeObserverJob: Job? = null
     private var preloadJob: Job? = null
-    private var transcriptionJob: Job? = null
+    private var finalizeJob: Job? = null
+    private var activePipeline: ChunkPipeline? = null
 
+    private var rootView: View? = null
     private lateinit var indicatorDot: View
     private lateinit var levelBarFill: View
     private lateinit var levelBarTrack: LinearLayout
     private lateinit var spinner: ProgressBar
     private lateinit var statusText: TextView
     private lateinit var timerText: TextView
-    private lateinit var cancelButton: Button
+    private lateinit var backButton: Button
     private lateinit var doneButton: Button
 
     override fun onCreateInputView(): View {
@@ -58,6 +63,7 @@ class VoiceImeService : InputMethodService() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
+        rootView = root
 
         // Subtle top divider
         root.addView(
@@ -72,7 +78,7 @@ class VoiceImeService : InputMethodService() {
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(18))
+            setPadding(dp(16), dp(14), dp(16), dp(20))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -107,7 +113,7 @@ class VoiceImeService : InputMethodService() {
         }
 
         statusText = TextView(this).apply {
-            text = "Listening..."
+            text = "Listening…"
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -143,7 +149,7 @@ class VoiceImeService : InputMethodService() {
                 dp(6),
             ).apply {
                 topMargin = dp(12)
-                bottomMargin = dp(14)
+                bottomMargin = dp(16)
             }
         }
 
@@ -157,47 +163,60 @@ class VoiceImeService : InputMethodService() {
         levelBarTrack.addView(levelBarFill)
         levelBarTrack.addView(levelBarSpacer)
 
-        // Action button row: Cancel + Done / Transcribe
-        val buttonRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Primary action area: large full-width Done pill (no Cancel button in recording bar).
+        // A simple Back button is shown only in error states so the user is never stuck.
+        val actionContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        cancelButton = Button(this).apply {
-            text = "Cancel"
-            isAllCaps = false
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            background = roundedRect(COLOR_CANCEL_BG, dp(12).toFloat(), COLOR_BORDER)
-            stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
-                marginEnd = dp(10)
-            }
-            setOnClickListener { onCancelClicked() }
-        }
-
         doneButton = Button(this).apply {
-            text = "Done"
+            text = "✓ Done"
             isAllCaps = false
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = roundedRect(COLOR_ACCENT_BLUE, dp(12).toFloat())
+            background = roundedRect(COLOR_ACCENT_BLUE, dp(18).toFloat())
             stateListAnimator = null
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1.4f)
+            minHeight = dp(68)
+            minimumHeight = dp(68)
+            setPadding(dp(28), dp(16), dp(28), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
             setOnClickListener { onDoneClicked() }
         }
 
-        buttonRow.addView(cancelButton)
-        buttonRow.addView(doneButton)
+        backButton = Button(this).apply {
+            text = "Back"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            background = roundedRect(COLOR_CANCEL_BG, dp(14).toFloat(), COLOR_BORDER)
+            stateListAnimator = null
+            minHeight = dp(52)
+            minimumHeight = dp(52)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+            }
+            setOnClickListener { onBackClicked() }
+        }
+
+        actionContainer.addView(doneButton)
+        actionContainer.addView(backButton)
 
         content.addView(statusRow)
         content.addView(levelBarTrack)
-        content.addView(buttonRow)
+        content.addView(actionContainer)
         root.addView(content)
 
         return root
@@ -214,7 +233,6 @@ class VoiceImeService : InputMethodService() {
         ) {
             showErrorBar(
                 message = "Grant Microphone permission in CohereVoiceIME app",
-                cancelLabel = "Back",
             )
             return
         }
@@ -223,7 +241,6 @@ class VoiceImeService : InputMethodService() {
         if (!availability.isReady) {
             showErrorBar(
                 message = "Model files missing. Open CohereVoiceIME app to complete setup.",
-                cancelLabel = "Back",
             )
             return
         }
@@ -235,17 +252,23 @@ class VoiceImeService : InputMethodService() {
             }
         }
 
+        val pipeline = createChunkPipeline()
+        activePipeline = pipeline
+
         showListeningBar()
-        val started = audioRecorder.startRecording { maxSamples ->
-            // AudioRecorder may invoke this callback from its recording thread.
-            serviceScope.launch {
-                transcribeAndCommit(maxSamples)
-            }
-        }
+        val started = audioRecorder.startRecording(
+            onMicReady = {
+                rootView?.post { performCrispHaptic() }
+            },
+            onChunkReady = { chunk ->
+                pipeline.enqueue(chunk)
+            },
+        )
         if (!started) {
+            pipeline.cancel()
+            activePipeline = null
             showErrorBar(
                 message = "Unable to start microphone recording.",
-                cancelLabel = "Back",
             )
             return
         }
@@ -262,6 +285,32 @@ class VoiceImeService : InputMethodService() {
         stopActiveJobsAndRecording()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun createChunkPipeline(): ChunkPipeline {
+        val pipeline = ChunkPipeline()
+        pipeline.consumerJob = serviceScope.launch {
+            for (chunk in pipeline.channel) {
+                val result = CohereRecognizerManager.transcribe(applicationContext, chunk)
+                result.fold(
+                    onSuccess = { output ->
+                        val text = output.text.trim()
+                        if (text.isNotEmpty()) {
+                            pipeline.transcriptParts.add(text)
+                        }
+                        val doneCount = pipeline.completedChunks.incrementAndGet()
+                        if (!finishingSession.get() && ::statusText.isInitialized) {
+                            val label = if (doneCount == 1) "1 part ready" else "$doneCount parts ready"
+                            statusText.text = "Listening… ($label)"
+                        }
+                    },
+                    onFailure = { throwable ->
+                        pipeline.lastError = throwable
+                    },
+                )
+            }
+        }
+        return pipeline
     }
 
     private fun startFlowObservers() {
@@ -281,53 +330,91 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
-    private fun onCancelClicked() {
+    private fun onBackClicked() {
         stopActiveJobsAndRecording()
         returnToPreviousIme()
     }
 
     private fun onDoneClicked() {
-        if (transcriptionInFlight.get()) return
-        val samples = audioRecorder.stopRecording()
-        transcribeAndCommit(samples)
-    }
+        if (!finishingSession.compareAndSet(false, true)) return
 
-    private fun transcribeAndCommit(samples: FloatArray) {
-        if (!transcriptionInFlight.compareAndSet(false, true)) return
-
+        performCrispHaptic()
         elapsedObserverJob?.cancel()
         amplitudeObserverJob?.cancel()
 
-        if (samples.isEmpty()) {
-            transcriptionInFlight.set(false)
+        val pipeline = activePipeline
+        val tailSamples = audioRecorder.stopRecording()
+
+        if (pipeline == null) {
+            finishingSession.set(false)
+            returnToPreviousIme()
+            return
+        }
+
+        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0
+        val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
+        val shouldTranscribeTail = tailSamples.isNotEmpty() && (
+            !hasPriorChunks ||
+                (tailDurationSeconds >= MIN_TAIL_SECONDS && AudioRecorder.hasSpeech(tailSamples))
+            )
+
+        if (shouldTranscribeTail) {
+            pipeline.enqueue(tailSamples)
+        }
+        pipeline.close()
+
+        if (pipeline.enqueuedChunks.get() == 0) {
+            activePipeline = null
+            finishingSession.set(false)
             returnToPreviousIme()
             return
         }
 
         showTranscribingBar()
 
-        transcriptionJob = serviceScope.launch {
+        finalizeJob = serviceScope.launch {
             try {
-                val result = CohereRecognizerManager.transcribe(applicationContext, samples)
-                result.fold(
-                    onSuccess = { output ->
-                        val text = output.text.trim()
-                        if (text.isNotEmpty()) {
-                            currentInputConnection?.commitText(text, 1)
-                        }
-                        returnToPreviousIme()
-                    },
-                    onFailure = { throwable ->
-                        showErrorBar(
-                            message = throwable.message ?: "Transcription failed.",
-                            cancelLabel = "Back",
-                        )
-                    },
-                )
+                pipeline.consumerJob?.join()
+                val joined = pipeline.transcriptParts.joinToString(" ").trim()
+                if (joined.isNotEmpty()) {
+                    commitWithSmartLeadingSpace(joined)
+                    returnToPreviousIme()
+                } else if (pipeline.lastError != null) {
+                    showErrorBar(
+                        message = pipeline.lastError?.message ?: "Transcription failed.",
+                    )
+                } else {
+                    returnToPreviousIme()
+                }
             } finally {
-                transcriptionInFlight.set(false)
+                if (activePipeline === pipeline) {
+                    activePipeline = null
+                }
+                finishingSession.set(false)
             }
         }
+    }
+
+    private fun commitWithSmartLeadingSpace(transcript: String) {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(1, 0)
+        val needsLeadingSpace = !before.isNullOrEmpty() && run {
+            val prevChar = before[before.length - 1]
+            !prevChar.isWhitespace() &&
+                prevChar !in NO_SPACE_AFTER_CHARS
+        }
+        val textToCommit = if (needsLeadingSpace) " $transcript" else transcript
+        ic.commitText(textToCommit, 1)
+    }
+
+    private fun performCrispHaptic() {
+        val view = rootView ?: return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        view.performHapticFeedback(constant)
     }
 
     private fun stopActiveJobsAndRecording() {
@@ -335,11 +422,13 @@ class VoiceImeService : InputMethodService() {
         elapsedObserverJob = null
         amplitudeObserverJob?.cancel()
         amplitudeObserverJob = null
-        transcriptionJob?.cancel()
-        transcriptionJob = null
+        finalizeJob?.cancel()
+        finalizeJob = null
         preloadJob?.cancel()
         preloadJob = null
-        transcriptionInFlight.set(false)
+        activePipeline?.cancel()
+        activePipeline = null
+        finishingSession.set(false)
         audioRecorder.cancelRecording()
     }
 
@@ -351,34 +440,34 @@ class VoiceImeService : InputMethodService() {
             setColor(COLOR_RECORDING)
         }
         spinner.visibility = View.GONE
-        statusText.text = "Listening..."
+        statusText.text = "Listening…"
         statusText.setTextColor(COLOR_TEXT_PRIMARY)
         timerText.visibility = View.VISIBLE
         timerText.text = formatElapsed(0f)
         levelBarTrack.visibility = View.VISIBLE
         updateAmplitudeVisuals(0f)
-        cancelButton.text = "Cancel"
         doneButton.visibility = View.VISIBLE
         doneButton.isEnabled = true
         doneButton.alpha = 1f
-        doneButton.text = "Done"
+        doneButton.text = "✓ Done"
+        backButton.visibility = View.GONE
     }
 
     private fun showTranscribingBar() {
         if (!::statusText.isInitialized) return
         indicatorDot.visibility = View.GONE
         spinner.visibility = View.VISIBLE
-        statusText.text = "Transcribing..."
+        statusText.text = "Transcribing…"
         statusText.setTextColor(COLOR_TEXT_PRIMARY)
         levelBarTrack.visibility = View.INVISIBLE
-        cancelButton.text = "Cancel"
         doneButton.visibility = View.VISIBLE
         doneButton.isEnabled = false
         doneButton.alpha = 0.5f
-        doneButton.text = "Transcribing..."
+        doneButton.text = "Transcribing…"
+        backButton.visibility = View.GONE
     }
 
-    private fun showErrorBar(message: String, cancelLabel: String) {
+    private fun showErrorBar(message: String) {
         if (!::statusText.isInitialized) return
         indicatorDot.visibility = View.VISIBLE
         indicatorDot.background = GradientDrawable().apply {
@@ -390,8 +479,9 @@ class VoiceImeService : InputMethodService() {
         statusText.setTextColor(COLOR_WARNING)
         timerText.visibility = View.GONE
         levelBarTrack.visibility = View.GONE
-        cancelButton.text = cancelLabel
         doneButton.visibility = View.GONE
+        backButton.visibility = View.VISIBLE
+        backButton.text = "Back"
     }
 
     private fun updateAmplitudeVisuals(rawLevel: Float) {
@@ -436,7 +526,15 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun formatElapsed(seconds: Float): String {
-        return String.format(Locale.US, "%.1fs / %ds", seconds, AudioRecorder.MAX_DURATION_SECONDS)
+        val clamped = seconds.coerceAtLeast(0f)
+        return if (clamped < 60f) {
+            String.format(Locale.US, "%.1fs", clamped)
+        } else {
+            val totalSeconds = clamped.toInt()
+            val minutes = totalSeconds / 60
+            val remainderSeconds = totalSeconds % 60
+            String.format(Locale.US, "%d:%02d", minutes, remainderSeconds)
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -458,7 +556,37 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
+    private class ChunkPipeline {
+        val channel = Channel<FloatArray>(Channel.UNLIMITED)
+        val enqueuedChunks = AtomicInteger(0)
+        val completedChunks = AtomicInteger(0)
+        val transcriptParts = mutableListOf<String>()
+        var lastError: Throwable? = null
+        var consumerJob: Job? = null
+
+        fun enqueue(samples: FloatArray) {
+            if (samples.isEmpty()) return
+            enqueuedChunks.incrementAndGet()
+            channel.trySend(samples)
+        }
+
+        fun close() {
+            channel.close()
+        }
+
+        fun cancel() {
+            channel.close()
+            consumerJob?.cancel()
+            consumerJob = null
+        }
+    }
+
     companion object {
+        private const val MIN_TAIL_SECONDS = 0.25f
+        private val NO_SPACE_AFTER_CHARS = charArrayOf(
+            '(', '[', '{', '"', '\'', '\u201C', '\u2018', '/', '-',
+        )
+
         private const val COLOR_BG = 0xFF10131A.toInt()
         private const val COLOR_SURFACE_VARIANT = 0xFF1F2534.toInt()
         private const val COLOR_BORDER = 0xFF2B3245.toInt()

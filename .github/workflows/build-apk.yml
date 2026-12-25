@@ -99,5 +99,5 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest CohereVoiceIME-debug.apk \
-            --title "CohereVoiceIME (Debug APK)" \
-            --notes "100% offline Android voice IME powered by official k2-fsa Cohere Transcribe 2.0 Nano (int8, \`<|clean|>\` mode) + \`k2-fsa/sherpa-onnx\` \`master\` (\`${{ env.SHERPA_ONNX_SHORT_SHA }}\`, commit \`${{ env.SHERPA_ONNX_SHA }}\`, built for \`arm64-v8a\` with ONNX Runtime 1.32.0 and NeMo fbank fix). Zero internet permission."
+            --title "CohereVoiceIME v1.2 (Debug APK)" \
+            --notes "CohereVoiceIME v1.2 — 100% offline Android voice IME powered by official k2-fsa Cohere Transcribe 2.0 Nano (int8, \`<|clean|>\` mode) + \`k2-fsa/sherpa-onnx\` \`master\` (\`${{ env.SHERPA_ONNX_SHORT_SHA }}\`, commit \`${{ env.SHERPA_ONNX_SHA }}\`, \`arm64-v8a\`). Highlights: unlimited pause-stitched dictation with background chunk transcription, mic-ready & Done haptics, smart leading space, and a larger one-handed Done button. Zero internet permission."

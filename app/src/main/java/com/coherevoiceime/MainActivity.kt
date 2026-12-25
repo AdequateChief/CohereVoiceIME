@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,6 +62,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -80,10 +85,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.coherevoiceime.asr.CohereRecognizerManager
 import com.coherevoiceime.asr.ModelAvailability
 import com.coherevoiceime.audio.AudioRecorder
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private val DarkPalette = darkColorScheme(
     primary = Color(0xFF4F8CFF),
@@ -123,6 +130,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CohereVoiceSetupScreen() {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
@@ -142,12 +150,13 @@ private fun CohereVoiceSetupScreen() {
     var modelLoadError by remember { mutableStateOf<String?>(null) }
 
     var isTranscribing by remember { mutableStateOf(false) }
+    var completedParts by remember { mutableIntStateOf(0) }
     var transcript by remember { mutableStateOf("") }
     var latencyMs by remember { mutableStateOf<Long?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Guard against concurrent stop tap + 34s max-duration auto-stop firing together.
-    val transcriptionInFlight = remember { AtomicBoolean(false) }
+    val finishingSession = remember { AtomicBoolean(false) }
+    var activePipeline by remember { mutableStateOf<MainChunkPipeline?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -192,36 +201,113 @@ private fun CohereVoiceSetupScreen() {
         }
     }
 
-    fun runTranscription(samples: FloatArray) {
-        if (!transcriptionInFlight.compareAndSet(false, true)) return
-        if (samples.isEmpty()) {
-            transcriptionInFlight.set(false)
-            errorMessage = "No audio captured. Hold or speak for a moment before stopping."
-            return
-        }
-        isTranscribing = true
+    fun cancelActiveSession() {
+        activePipeline?.cancel()
+        activePipeline = null
+        audioRecorder.cancelRecording()
+        finishingSession.set(false)
+        isTranscribing = false
+        completedParts = 0
+    }
+
+    fun startDictationSession() {
+        cancelActiveSession()
         errorMessage = null
-        scope.launch {
-            try {
-                val result = CohereRecognizerManager.transcribe(context.applicationContext, samples)
+        transcript = ""
+        latencyMs = null
+        completedParts = 0
+
+        val pipeline = MainChunkPipeline()
+        pipeline.consumerJob = scope.launch {
+            for (chunk in pipeline.channel) {
+                val result = CohereRecognizerManager.transcribe(context.applicationContext, chunk)
                 isModelLoaded = CohereRecognizerManager.isLoaded()
                 result.fold(
                     onSuccess = { output ->
-                        transcript = output.text
-                        latencyMs = output.latencyMs
-                        errorMessage = if (output.text.isBlank()) {
-                            "No speech detected."
-                        } else {
-                            null
+                        pipeline.totalLatencyMs += output.latencyMs
+                        val partText = output.text.trim()
+                        if (partText.isNotEmpty()) {
+                            pipeline.transcriptParts.add(partText)
+                            transcript = pipeline.transcriptParts.joinToString(" ")
                         }
+                        completedParts = pipeline.completedChunks.incrementAndGet()
                     },
                     onFailure = { throwable ->
-                        errorMessage = throwable.message ?: "Transcription failed."
+                        pipeline.lastError = throwable
                     },
                 )
+            }
+        }
+        activePipeline = pipeline
+
+        val started = audioRecorder.startRecording(
+            onMicReady = {
+                view.post { performCrispHaptic(view) }
+            },
+            onChunkReady = { chunk ->
+                pipeline.enqueue(chunk)
+            },
+        )
+        if (!started) {
+            pipeline.cancel()
+            activePipeline = null
+            errorMessage = "Could not start microphone recording."
+        }
+    }
+
+    fun stopDictationSession() {
+        if (!finishingSession.compareAndSet(false, true)) return
+
+        performCrispHaptic(view)
+        val pipeline = activePipeline
+        val tailSamples = audioRecorder.stopRecording()
+
+        if (pipeline == null) {
+            finishingSession.set(false)
+            errorMessage = "No audio captured. Speak for a moment before stopping."
+            return
+        }
+
+        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0
+        val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
+        val shouldTranscribeTail = tailSamples.isNotEmpty() && (
+            !hasPriorChunks ||
+                (tailDurationSeconds >= 0.25f && AudioRecorder.hasSpeech(tailSamples))
+            )
+
+        if (shouldTranscribeTail) {
+            pipeline.enqueue(tailSamples)
+        }
+        pipeline.close()
+
+        if (pipeline.enqueuedChunks.get() == 0) {
+            activePipeline = null
+            finishingSession.set(false)
+            errorMessage = "No audio captured. Hold or speak for a moment before stopping."
+            return
+        }
+
+        isTranscribing = true
+        errorMessage = null
+
+        scope.launch {
+            try {
+                pipeline.consumerJob?.join()
+                val joined = pipeline.transcriptParts.joinToString(" ").trim()
+                transcript = joined
+                latencyMs = pipeline.totalLatencyMs
+                errorMessage = when {
+                    joined.isNotBlank() -> null
+                    pipeline.lastError != null -> pipeline.lastError?.message ?: "Transcription failed."
+                    else -> "No speech detected."
+                }
             } finally {
+                if (activePipeline === pipeline) {
+                    activePipeline = null
+                }
                 isTranscribing = false
-                transcriptionInFlight.set(false)
+                completedParts = 0
+                finishingSession.set(false)
             }
         }
     }
@@ -250,7 +336,7 @@ private fun CohereVoiceSetupScreen() {
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (audioRecorder.isRecording.value) {
-                        audioRecorder.cancelRecording()
+                        cancelActiveSession()
                     }
                 }
                 else -> Unit
@@ -259,7 +345,7 @@ private fun CohereVoiceSetupScreen() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            audioRecorder.cancelRecording()
+            cancelActiveSession()
         }
     }
 
@@ -309,10 +395,10 @@ private fun CohereVoiceSetupScreen() {
                 isTranscribing = isTranscribing,
                 elapsedSeconds = elapsedSeconds,
                 amplitude = amplitude,
+                completedParts = completedParts,
                 onToggleTalk = {
                     if (isRecording) {
-                        val samples = audioRecorder.stopRecording()
-                        runTranscription(samples)
+                        stopDictationSession()
                     } else if (
                         ContextCompat.checkSelfPermission(
                             context,
@@ -322,19 +408,11 @@ private fun CohereVoiceSetupScreen() {
                         hasMicPermission = false
                         permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     } else {
-                        errorMessage = null
-                        val started = audioRecorder.startRecording { maxSamples ->
-                            scope.launch(Dispatchers.Main) {
-                                runTranscription(maxSamples)
-                            }
-                        }
-                        if (!started) {
-                            errorMessage = "Could not start microphone recording."
-                        }
+                        startDictationSession()
                     }
                 },
                 onCancelRecording = {
-                    audioRecorder.cancelRecording()
+                    cancelActiveSession()
                     errorMessage = null
                 },
             )
@@ -567,6 +645,7 @@ private fun TapToTalkCard(
     isTranscribing: Boolean,
     elapsedSeconds: Float,
     amplitude: Float,
+    completedParts: Int,
     onToggleTalk: () -> Unit,
     onCancelRecording: () -> Unit,
 ) {
@@ -604,7 +683,11 @@ private fun TapToTalkCard(
         ) {
             Text(
                 text = when {
-                    isTranscribing -> "Transcribing..."
+                    isTranscribing -> "Transcribing…"
+                    isRecording && completedParts > 0 -> {
+                        val partLabel = if (completedParts == 1) "1 part ready" else "$completedParts parts ready"
+                        "Listening ($partLabel) — Tap to Stop"
+                    }
                     isRecording -> "Listening — Tap to Stop & Transcribe"
                     else -> "Tap to Talk"
                 },
@@ -655,20 +738,14 @@ private fun TapToTalkCard(
                 }
             }
 
-            // Timer & audio level indicator
+            // Timer & audio level indicator (unlimited duration)
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val formattedElapsed = String.format(
-                    Locale.US,
-                    "%.1fs / %ds",
-                    elapsedSeconds,
-                    AudioRecorder.MAX_DURATION_SECONDS,
-                )
                 Text(
-                    text = formattedElapsed,
+                    text = formatElapsed(elapsedSeconds),
                     style = MaterialTheme.typography.bodyMedium,
                     fontFamily = FontFamily.Monospace,
                     color = if (isRecording) {
@@ -780,6 +857,53 @@ private fun TranscriptCard(
                 )
             }
         }
+    }
+}
+
+private class MainChunkPipeline {
+    val channel = Channel<FloatArray>(Channel.UNLIMITED)
+    val enqueuedChunks = AtomicInteger(0)
+    val completedChunks = AtomicInteger(0)
+    val transcriptParts = mutableListOf<String>()
+    var totalLatencyMs: Long = 0L
+    var lastError: Throwable? = null
+    var consumerJob: Job? = null
+
+    fun enqueue(samples: FloatArray) {
+        if (samples.isEmpty()) return
+        enqueuedChunks.incrementAndGet()
+        channel.trySend(samples)
+    }
+
+    fun close() {
+        channel.close()
+    }
+
+    fun cancel() {
+        channel.close()
+        consumerJob?.cancel()
+        consumerJob = null
+    }
+}
+
+private fun performCrispHaptic(view: View) {
+    val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        HapticFeedbackConstants.CONFIRM
+    } else {
+        HapticFeedbackConstants.KEYBOARD_TAP
+    }
+    view.performHapticFeedback(constant)
+}
+
+private fun formatElapsed(seconds: Float): String {
+    val clamped = seconds.coerceAtLeast(0f)
+    return if (clamped < 60f) {
+        String.format(Locale.US, "%.1fs", clamped)
+    } else {
+        val totalSeconds = clamped.toInt()
+        val minutes = totalSeconds / 60
+        val remainderSeconds = totalSeconds % 60
+        String.format(Locale.US, "%d:%02d", minutes, remainderSeconds)
     }
 }
 
