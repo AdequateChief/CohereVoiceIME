@@ -346,14 +346,42 @@ class VoiceImeService : InputMethodService() {
         val readyText = pendingCommitText
         if (readyText != null) {
             if (isPendingCommitValidFor(incomingPackage)) {
-                clearPendingCommit()
-                hideFloatingOverlay()
-                commitWithSmartLeadingSpace(readyText)
-                returnToPreviousIme()
+                val isEditable = (info?.inputType ?: EditorInfo.TYPE_NULL) != EditorInfo.TYPE_NULL &&
+                    currentInputConnection != null
+                if (!isEditable) {
+                    if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                        floatingOverlay.showReadyToInsertState()
+                    }
+                    return
+                }
+                val committed = commitWithSmartLeadingSpace(readyText)
+                if (committed) {
+                    clearPendingCommit()
+                    hideFloatingOverlay()
+                    returnToPreviousIme()
+                } else {
+                    // Rare race while EditText is still attaching: retry once after 80ms.
+                    serviceScope.launch {
+                        delay(80L)
+                        val stillPending = pendingCommitText
+                        if (stillPending != null && isPendingCommitValidFor(incomingPackage)) {
+                            val retryCommitted = currentInputConnection != null &&
+                                commitWithSmartLeadingSpace(stillPending)
+                            if (retryCommitted) {
+                                clearPendingCommit()
+                                hideFloatingOverlay()
+                                returnToPreviousIme()
+                            } else if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                                floatingOverlay.showReadyToInsertState()
+                            }
+                        }
+                    }
+                }
                 return
             } else {
                 // Different app or expired (> 2 min): discard pending commit cleanly.
                 clearPendingCommit()
+                hideFloatingOverlay()
             }
         }
 
@@ -786,9 +814,8 @@ class VoiceImeService : InputMethodService() {
 
             val text = readyStitched
             if (!text.isNullOrEmpty()) {
-                if (isInputViewShown && currentInputConnection != null) {
+                if (isInputViewShown && currentInputConnection != null && commitWithSmartLeadingSpace(text)) {
                     hideFloatingOverlay()
-                    commitWithSmartLeadingSpace(text)
                     returnToPreviousIme()
                 } else {
                     pendingCommitText = text
@@ -797,7 +824,6 @@ class VoiceImeService : InputMethodService() {
                     if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
                         floatingOverlay.showReadyToInsertState()
                     }
-                    requestShowSelf(0)
                 }
             } else {
                 hideFloatingOverlay()
@@ -914,8 +940,7 @@ class VoiceImeService : InputMethodService() {
                 prevChar !in NO_SPACE_AFTER_CHARS
         }
         val textToCommit = if (needsLeadingSpace) " $transcript" else transcript
-        ic.commitText(textToCommit, 1)
-        return true
+        return ic.commitText(textToCommit, 1)
     }
 
     private fun performCrispHaptic() {
