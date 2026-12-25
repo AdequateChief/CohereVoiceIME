@@ -1,24 +1,32 @@
 package com.coherevoiceime
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.coherevoiceime.asr.CohereRecognizerManager
+import com.coherevoiceime.asr.SeamPunctuator
 import com.coherevoiceime.audio.AudioRecorder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,11 +34,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.sin
 
 class VoiceImeService : InputMethodService() {
 
@@ -42,17 +54,29 @@ class VoiceImeService : InputMethodService() {
     private var amplitudeObserverJob: Job? = null
     private var preloadJob: Job? = null
     private var finalizeJob: Job? = null
+    private var graceTimerJob: Job? = null
     private var activePipeline: ChunkPipeline? = null
+
+    private var activePackageName: String? = null
+    private val pendingDraftParts = mutableListOf<String>()
+    private var pendingDraftPackageName: String? = null
+    private var pendingDraftTimestampMs: Long = 0L
 
     private var rootView: View? = null
     private lateinit var indicatorDot: View
-    private lateinit var levelBarFill: View
-    private lateinit var levelBarTrack: LinearLayout
-    private lateinit var spinner: ProgressBar
-    private lateinit var statusText: TextView
+    private lateinit var listeningLabel: TextView
     private lateinit var timerText: TextView
-    private lateinit var backButton: Button
-    private lateinit var doneButton: Button
+    private lateinit var partStatusPill: TextView
+
+    private lateinit var finishCanvas: LinearLayout
+    private lateinit var waveformView: WaveformView
+    private lateinit var finishSpinner: ProgressBar
+    private lateinit var canvasHintText: TextView
+    private lateinit var errorText: TextView
+
+    private lateinit var backspaceButton: TextView
+    private lateinit var clearButton: TextView
+    private lateinit var keyboardButton: TextView
 
     override fun onCreateInputView(): View {
         val root = LinearLayout(this).apply {
@@ -78,45 +102,28 @@ class VoiceImeService : InputMethodService() {
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(20))
+            setPadding(dp(14), dp(8), dp(14), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        // Top status row: live indicator dot / spinner, status label, elapsed timer
+        // 1. Top status strip (~22dp):
+        //    Left: Always-visible pulsing dot + "Listening" + live timer ("0:24")
+        //    Right: Compact status pill ("Transcribing part N…" -> "N parts saved")
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(24),
             )
         }
 
-        indicatorDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_RECORDING)
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply {
-                marginEnd = dp(10)
-            }
-        }
-
-        spinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-                marginEnd = dp(10)
-            }
-        }
-
-        statusText = TextView(this).apply {
-            text = "Listening…"
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        val leftStatusGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -124,10 +131,33 @@ class VoiceImeService : InputMethodService() {
             )
         }
 
+        indicatorDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_LIVE_DOT)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+                marginEnd = dp(7)
+            }
+        }
+
+        listeningLabel = TextView(this).apply {
+            text = "Listening"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginEnd = dp(8)
+            }
+        }
+
         timerText = TextView(this).apply {
             text = formatElapsed(0f)
             setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.MONOSPACE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -135,88 +165,128 @@ class VoiceImeService : InputMethodService() {
             )
         }
 
-        statusRow.addView(indicatorDot)
-        statusRow.addView(spinner)
-        statusRow.addView(statusText)
-        statusRow.addView(timerText)
+        leftStatusGroup.addView(indicatorDot)
+        leftStatusGroup.addView(listeningLabel)
+        leftStatusGroup.addView(timerText)
 
-        // Compact live audio level bar
-        levelBarTrack = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundedRect(COLOR_SURFACE_VARIANT, dp(4).toFloat())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(6),
-            ).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(16)
-            }
-        }
-
-        levelBarFill = View(this).apply {
-            background = roundedRect(COLOR_ACCENT_GREEN, dp(4).toFloat())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.02f)
-        }
-        val levelBarSpacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.98f)
-        }
-        levelBarTrack.addView(levelBarFill)
-        levelBarTrack.addView(levelBarSpacer)
-
-        // Primary action area: large full-width Done pill (no Cancel button in recording bar).
-        // A simple Back button is shown only in error states so the user is never stuck.
-        val actionContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-        doneButton = Button(this).apply {
-            text = "✓ Done"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = roundedRect(COLOR_ACCENT_BLUE, dp(18).toFloat())
-            stateListAnimator = null
-            minHeight = dp(68)
-            minimumHeight = dp(68)
-            setPadding(dp(28), dp(16), dp(28), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-            setOnClickListener { onDoneClicked() }
-        }
-
-        backButton = Button(this).apply {
-            text = "Back"
-            isAllCaps = false
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            background = roundedRect(COLOR_CANCEL_BG, dp(14).toFloat(), COLOR_BORDER)
-            stateListAnimator = null
-            minHeight = dp(52)
-            minimumHeight = dp(52)
+        partStatusPill = TextView(this).apply {
             visibility = View.GONE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(9), dp(2), dp(9), dp(2))
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        statusRow.addView(leftStatusGroup)
+        statusRow.addView(partStatusPill)
+
+        // 2. Huge central tap-to-finish canvas (~88dp):
+        //    Full-width rounded dark interactive surface with live 19-bar waveform + subtle label
+        finishCanvas = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            background = rippleRoundedRect(
+                fillColor = COLOR_CANVAS_BG,
+                rippleColor = COLOR_CANVAS_RIPPLE,
+                radiusPx = dp(16).toFloat(),
+                strokeColor = COLOR_CANVAS_BORDER,
+            )
+            setPadding(dp(16), dp(10), dp(16), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(88),
             ).apply {
                 topMargin = dp(8)
+                bottomMargin = dp(6)
             }
-            setOnClickListener { onBackClicked() }
+            setOnClickListener { onFinishCanvasClicked() }
         }
 
-        actionContainer.addView(doneButton)
-        actionContainer.addView(backButton)
+        val visualSlot = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(46),
+            )
+        }
+
+        waveformView = WaveformView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        finishSpinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        }
+
+        errorText = TextView(this).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_WARNING)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+        }
+
+        visualSlot.addView(waveformView)
+        visualSlot.addView(finishSpinner)
+        visualSlot.addView(errorText)
+
+        canvasHintText = TextView(this).apply {
+            text = "Tap anywhere to finish & insert"
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(4)
+            }
+        }
+
+        finishCanvas.addView(visualSlot)
+        finishCanvas.addView(canvasHintText)
+
+        // 3. Low-profile bottom utility row (~30dp): Backspace, Clear, Keyboard
+        val utilityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(30),
+            )
+        }
+
+        backspaceButton = createUtilityButton("⌫") {
+            currentInputConnection?.deleteSurroundingText(1, 0)
+        }
+        clearButton = createUtilityButton("✕") {
+            onClearClicked()
+        }
+        keyboardButton = createUtilityButton("⌨") {
+            onKeyboardClicked()
+        }
+
+        utilityRow.addView(backspaceButton)
+        utilityRow.addView(clearButton)
+        utilityRow.addView(keyboardButton)
 
         content.addView(statusRow)
-        content.addView(levelBarTrack)
-        content.addView(actionContainer)
+        content.addView(finishCanvas)
+        content.addView(utilityRow)
         root.addView(content)
 
         return root
@@ -224,71 +294,199 @@ class VoiceImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        stopActiveJobsAndRecording()
+        cancelGraceTimer()
+
+        val incomingPackage = info?.packageName
+
+        // If already listening live in the same app (e.g., user scrolled chat and tapped back),
+        // seamlessly reattach UI without restarting mic or re-firing mic-ready haptic.
+        val livePipeline = activePipeline
+        if (audioRecorder.isRecording.value && livePipeline != null && !finishingSession.get()) {
+            val sameApp = activePackageName == null ||
+                incomingPackage == null ||
+                incomingPackage == activePackageName
+            if (sameApp) {
+                if (activePackageName == null) {
+                    activePackageName = incomingPackage
+                }
+                showListeningState(resetTimer = false)
+                timerText.text = formatElapsed(audioRecorder.elapsedSeconds.value)
+                updatePartStatusPill(livePipeline)
+                startFlowObservers()
+                return
+            } else {
+                // Different app opened while recording in background: stop old session cleanly.
+                stopActiveJobsAndRecording(clearDraft = true)
+            }
+        } else if (finishingSession.get()) {
+            // Still finalizing a previous tap; keep UI in finishing state.
+            showFinishingState()
+            return
+        }
+
+        // Discard pending draft if it belongs to a different app or has expired (> 2 min).
+        prunePendingDraft(incomingPackage)
 
         if (ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO,
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            showErrorBar(
-                message = "Grant Microphone permission in CohereVoiceIME app",
-            )
+            showErrorState("Grant Microphone permission in CohereVoiceIME app")
             return
         }
 
         val availability = CohereRecognizerManager.checkModelAvailability(applicationContext)
         if (!availability.isReady) {
-            showErrorBar(
-                message = "Model files missing. Open CohereVoiceIME app to complete setup.",
-            )
+            showErrorState("Model files missing. Open CohereVoiceIME app to complete setup.")
             return
         }
 
-        // Pre-warm model in the background while the user speaks if not yet cached.
-        if (!CohereRecognizerManager.isLoaded()) {
-            preloadJob = serviceScope.launch {
+        activePackageName = incomingPackage
+        startFreshListeningSession()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+
+        // Detach UI observers while keyboard window is hidden.
+        elapsedObserverJob?.cancel()
+        elapsedObserverJob = null
+        amplitudeObserverJob?.cancel()
+        amplitudeObserverJob = null
+
+        // Continuous scroll-safe listening: if recording is live, keep mic & background
+        // transcription running across keyboard hides (e.g. scrolling up to read chat),
+        // guarded by a 45-second grace timer so the mic never stays open forever.
+        if (audioRecorder.isRecording.value && activePipeline != null && !finishingSession.get()) {
+            startGraceTimer()
+        }
+    }
+
+    override fun onDestroy() {
+        cancelGraceTimer()
+        stopActiveJobsAndRecording(clearDraft = true)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startFreshListeningSession() {
+        stopActiveJobsAndRecording(clearDraft = false)
+
+        // Pre-warm ASR and punctuation models in the background while the user speaks.
+        preloadJob = serviceScope.launch {
+            if (!CohereRecognizerManager.isLoaded()) {
                 CohereRecognizerManager.ensureLoaded(applicationContext)
             }
+            SeamPunctuator.ensureLoaded(applicationContext)
         }
 
-        val pipeline = createChunkPipeline()
+        // Consume any non-expired pending draft for the same app.
+        val seededParts = if (pendingDraftParts.isNotEmpty() && isPendingDraftValidFor(activePackageName)) {
+            pendingDraftParts.toList().also { clearPendingDraft() }
+        } else {
+            clearPendingDraft()
+            emptyList()
+        }
+
+        val pipeline = createChunkPipeline(seededParts)
         activePipeline = pipeline
 
-        showListeningBar()
+        showListeningState(resetTimer = true)
+        updatePartStatusPill(pipeline)
+
         val started = audioRecorder.startRecording(
             onMicReady = {
+                // Single crisp haptic at the very start of a fresh recording session.
                 rootView?.post { performCrispHaptic() }
             },
             onChunkReady = { chunk ->
                 pipeline.enqueue(chunk)
+                rootView?.post {
+                    if (activePipeline === pipeline && !finishingSession.get()) {
+                        updatePartStatusPill(pipeline)
+                    }
+                }
             },
         )
         if (!started) {
             pipeline.cancel()
             activePipeline = null
-            showErrorBar(
-                message = "Unable to start microphone recording.",
-            )
+            showErrorState("Unable to start microphone recording.")
             return
         }
 
         startFlowObservers()
     }
 
-    override fun onFinishInputView(finishingInput: Boolean) {
-        super.onFinishInputView(finishingInput)
-        stopActiveJobsAndRecording()
+    private fun startGraceTimer() {
+        cancelGraceTimer()
+        graceTimerJob = serviceScope.launch {
+            delay(GRACE_TIMEOUT_MS)
+            if (finishingSession.get()) return@launch
+            val pipeline = activePipeline ?: return@launch
+            if (!audioRecorder.isRecording.value) return@launch
+
+            val savedPackage = activePackageName
+            val tailSamples = audioRecorder.stopRecording()
+
+            val hasPriorChunks = pipeline.enqueuedChunks.get() > 0 || pipeline.transcriptParts.isNotEmpty()
+            val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
+            val shouldTranscribeTail = tailSamples.isNotEmpty() && (
+                !hasPriorChunks ||
+                    (tailDurationSeconds >= MIN_TAIL_SECONDS && AudioRecorder.hasSpeech(tailSamples))
+                )
+
+            if (shouldTranscribeTail) {
+                pipeline.enqueue(tailSamples)
+            }
+            pipeline.close()
+
+            try {
+                pipeline.consumerJob?.join()
+                if (pipeline.transcriptParts.isNotEmpty()) {
+                    pendingDraftParts.clear()
+                    pendingDraftParts.addAll(pipeline.transcriptParts)
+                    pendingDraftPackageName = savedPackage
+                    pendingDraftTimestampMs = SystemClock.elapsedRealtime()
+                }
+            } finally {
+                if (activePipeline === pipeline) {
+                    activePipeline = null
+                }
+            }
+        }
     }
 
-    override fun onDestroy() {
-        stopActiveJobsAndRecording()
-        serviceScope.cancel()
-        super.onDestroy()
+    private fun cancelGraceTimer() {
+        graceTimerJob?.cancel()
+        graceTimerJob = null
     }
 
-    private fun createChunkPipeline(): ChunkPipeline {
-        val pipeline = ChunkPipeline()
+    private fun prunePendingDraft(incomingPackage: String?) {
+        if (pendingDraftParts.isEmpty()) return
+        if (!isPendingDraftValidFor(incomingPackage)) {
+            clearPendingDraft()
+        }
+    }
+
+    private fun isPendingDraftValidFor(packageName: String?): Boolean {
+        if (pendingDraftParts.isEmpty()) return false
+        val ageMs = SystemClock.elapsedRealtime() - pendingDraftTimestampMs
+        if (ageMs < 0L || ageMs > DRAFT_TTL_MS) return false
+        return pendingDraftPackageName == null ||
+            packageName == null ||
+            pendingDraftPackageName == packageName
+    }
+
+    private fun clearPendingDraft() {
+        pendingDraftParts.clear()
+        pendingDraftPackageName = null
+        pendingDraftTimestampMs = 0L
+    }
+
+    private fun createChunkPipeline(seededParts: List<String> = emptyList()): ChunkPipeline {
+        val pipeline = ChunkPipeline(seededParts)
         pipeline.consumerJob = serviceScope.launch {
             for (chunk in pipeline.channel) {
                 val result = CohereRecognizerManager.transcribe(applicationContext, chunk)
@@ -298,16 +496,16 @@ class VoiceImeService : InputMethodService() {
                         if (text.isNotEmpty()) {
                             pipeline.transcriptParts.add(text)
                         }
-                        val doneCount = pipeline.completedChunks.incrementAndGet()
-                        if (!finishingSession.get() && ::statusText.isInitialized) {
-                            val label = if (doneCount == 1) "1 part ready" else "$doneCount parts ready"
-                            statusText.text = "Listening… ($label)"
-                        }
+                        pipeline.completedChunks.incrementAndGet()
                     },
                     onFailure = { throwable ->
                         pipeline.lastError = throwable
                     },
                 )
+                pipeline.inFlightChunks.decrementAndGet()
+                if (activePipeline === pipeline && !finishingSession.get()) {
+                    updatePartStatusPill(pipeline)
+                }
             }
         }
         return pipeline
@@ -319,7 +517,9 @@ class VoiceImeService : InputMethodService() {
 
         elapsedObserverJob = serviceScope.launch {
             audioRecorder.elapsedSeconds.collectLatest { seconds ->
-                timerText.text = formatElapsed(seconds)
+                if (::timerText.isInitialized) {
+                    timerText.text = formatElapsed(seconds)
+                }
             }
         }
 
@@ -330,17 +530,36 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
-    private fun onBackClicked() {
-        stopActiveJobsAndRecording()
+    private fun onClearClicked() {
+        cancelGraceTimer()
+        stopActiveJobsAndRecording(clearDraft = true)
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED &&
+            CohereRecognizerManager.checkModelAvailability(applicationContext).isReady
+        ) {
+            startFreshListeningSession()
+        } else {
+            returnToPreviousIme()
+        }
+    }
+
+    private fun onKeyboardClicked() {
+        cancelGraceTimer()
+        stopActiveJobsAndRecording(clearDraft = true)
         returnToPreviousIme()
     }
 
-    private fun onDoneClicked() {
+    private fun onFinishCanvasClicked() {
         if (!finishingSession.compareAndSet(false, true)) return
 
-        performCrispHaptic()
+        cancelGraceTimer()
+        clearPendingDraft()
         elapsedObserverJob?.cancel()
+        elapsedObserverJob = null
         amplitudeObserverJob?.cancel()
+        amplitudeObserverJob = null
 
         val pipeline = activePipeline
         val tailSamples = audioRecorder.stopRecording()
@@ -351,7 +570,7 @@ class VoiceImeService : InputMethodService() {
             return
         }
 
-        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0
+        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0 || pipeline.transcriptParts.isNotEmpty()
         val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
         val shouldTranscribeTail = tailSamples.isNotEmpty() && (
             !hasPriorChunks ||
@@ -363,25 +582,25 @@ class VoiceImeService : InputMethodService() {
         }
         pipeline.close()
 
-        if (pipeline.enqueuedChunks.get() == 0) {
+        if (pipeline.enqueuedChunks.get() == 0 && pipeline.transcriptParts.isEmpty()) {
             activePipeline = null
             finishingSession.set(false)
             returnToPreviousIme()
             return
         }
 
-        showTranscribingBar()
+        showFinishingState()
 
         finalizeJob = serviceScope.launch {
             try {
                 pipeline.consumerJob?.join()
-                val joined = pipeline.transcriptParts.joinToString(" ").trim()
-                if (joined.isNotEmpty()) {
-                    commitWithSmartLeadingSpace(joined)
+                val stitched = SeamPunctuator.stitch(applicationContext, pipeline.transcriptParts)
+                if (stitched.isNotEmpty()) {
+                    commitWithSmartLeadingSpace(stitched)
                     returnToPreviousIme()
                 } else if (pipeline.lastError != null) {
-                    showErrorBar(
-                        message = pipeline.lastError?.message ?: "Transcription failed.",
+                    showErrorState(
+                        pipeline.lastError?.message ?: "Transcription failed.",
                     )
                 } else {
                     returnToPreviousIme()
@@ -417,7 +636,7 @@ class VoiceImeService : InputMethodService() {
         view.performHapticFeedback(constant)
     }
 
-    private fun stopActiveJobsAndRecording() {
+    private fun stopActiveJobsAndRecording(clearDraft: Boolean) {
         elapsedObserverJob?.cancel()
         elapsedObserverJob = null
         amplitudeObserverJob?.cancel()
@@ -430,76 +649,153 @@ class VoiceImeService : InputMethodService() {
         activePipeline = null
         finishingSession.set(false)
         audioRecorder.cancelRecording()
+        if (clearDraft) {
+            clearPendingDraft()
+        }
     }
 
-    private fun showListeningBar() {
-        if (!::statusText.isInitialized) return
+    private fun showListeningState(resetTimer: Boolean) {
+        if (!::listeningLabel.isInitialized) return
         indicatorDot.visibility = View.VISIBLE
         indicatorDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(COLOR_RECORDING)
+            setColor(COLOR_LIVE_DOT)
         }
-        spinner.visibility = View.GONE
-        statusText.text = "Listening…"
-        statusText.setTextColor(COLOR_TEXT_PRIMARY)
+        listeningLabel.text = "Listening"
+        listeningLabel.setTextColor(COLOR_TEXT_PRIMARY)
         timerText.visibility = View.VISIBLE
-        timerText.text = formatElapsed(0f)
-        levelBarTrack.visibility = View.VISIBLE
-        updateAmplitudeVisuals(0f)
-        doneButton.visibility = View.VISIBLE
-        doneButton.isEnabled = true
-        doneButton.alpha = 1f
-        doneButton.text = "✓ Done"
-        backButton.visibility = View.GONE
+        if (resetTimer) {
+            timerText.text = formatElapsed(0f)
+        }
+
+        finishCanvas.isEnabled = true
+        finishCanvas.isClickable = true
+        finishCanvas.alpha = 1f
+        waveformView.visibility = View.VISIBLE
+        waveformView.reset()
+        finishSpinner.visibility = View.GONE
+        errorText.visibility = View.GONE
+        canvasHintText.visibility = View.VISIBLE
+        canvasHintText.text = "Tap anywhere to finish & insert"
+        canvasHintText.setTextColor(COLOR_TEXT_MUTED)
+
+        backspaceButton.isEnabled = true
+        backspaceButton.alpha = 1f
+        clearButton.isEnabled = true
+        clearButton.alpha = 1f
     }
 
-    private fun showTranscribingBar() {
-        if (!::statusText.isInitialized) return
-        indicatorDot.visibility = View.GONE
-        spinner.visibility = View.VISIBLE
-        statusText.text = "Transcribing…"
-        statusText.setTextColor(COLOR_TEXT_PRIMARY)
-        levelBarTrack.visibility = View.INVISIBLE
-        doneButton.visibility = View.VISIBLE
-        doneButton.isEnabled = false
-        doneButton.alpha = 0.5f
-        doneButton.text = "Transcribing…"
-        backButton.visibility = View.GONE
+    private fun showFinishingState() {
+        if (!::listeningLabel.isInitialized) return
+        finishCanvas.isEnabled = false
+        finishCanvas.isClickable = false
+        finishCanvas.alpha = 0.85f
+        waveformView.visibility = View.INVISIBLE
+        finishSpinner.visibility = View.VISIBLE
+        errorText.visibility = View.GONE
+        canvasHintText.visibility = View.VISIBLE
+        canvasHintText.text = "Finishing…"
+        canvasHintText.setTextColor(COLOR_ACCENT_BLUE_TEXT)
+
+        backspaceButton.isEnabled = false
+        backspaceButton.alpha = 0.4f
+        clearButton.isEnabled = false
+        clearButton.alpha = 0.4f
     }
 
-    private fun showErrorBar(message: String) {
-        if (!::statusText.isInitialized) return
+    private fun showErrorState(message: String) {
+        if (!::listeningLabel.isInitialized) return
         indicatorDot.visibility = View.VISIBLE
         indicatorDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(COLOR_WARNING)
         }
-        spinner.visibility = View.GONE
-        statusText.text = message
-        statusText.setTextColor(COLOR_WARNING)
+        listeningLabel.text = "Attention"
+        listeningLabel.setTextColor(COLOR_WARNING)
         timerText.visibility = View.GONE
-        levelBarTrack.visibility = View.GONE
-        doneButton.visibility = View.GONE
-        backButton.visibility = View.VISIBLE
-        backButton.text = "Back"
+        partStatusPill.visibility = View.GONE
+
+        finishCanvas.isEnabled = false
+        finishCanvas.isClickable = false
+        finishCanvas.alpha = 1f
+        waveformView.visibility = View.GONE
+        finishSpinner.visibility = View.GONE
+        errorText.visibility = View.VISIBLE
+        errorText.text = message
+        canvasHintText.visibility = View.GONE
+
+        backspaceButton.isEnabled = false
+        backspaceButton.alpha = 0.4f
+        clearButton.isEnabled = true
+        clearButton.alpha = 1f
+    }
+
+    private fun updatePartStatusPill(pipeline: ChunkPipeline) {
+        if (!::partStatusPill.isInitialized) return
+        val inFlight = pipeline.inFlightChunks.get()
+        val savedCount = pipeline.completedChunks.get()
+
+        when {
+            inFlight > 0 -> {
+                val partNumber = savedCount + 1
+                partStatusPill.visibility = View.VISIBLE
+                partStatusPill.text = "Transcribing part $partNumber…"
+                partStatusPill.setTextColor(COLOR_ACCENT_BLUE_TEXT)
+                partStatusPill.background = roundedRect(
+                    fillColor = COLOR_PILL_ACTIVE_BG,
+                    radiusPx = dp(10).toFloat(),
+                    strokeColor = COLOR_PILL_ACTIVE_BORDER,
+                )
+            }
+            savedCount > 0 -> {
+                partStatusPill.visibility = View.VISIBLE
+                partStatusPill.text = if (savedCount == 1) "1 part saved" else "$savedCount parts saved"
+                partStatusPill.setTextColor(COLOR_TEXT_SECONDARY)
+                partStatusPill.background = roundedRect(
+                    fillColor = COLOR_PILL_MUTED_BG,
+                    radiusPx = dp(10).toFloat(),
+                    strokeColor = COLOR_BORDER,
+                )
+            }
+            else -> {
+                partStatusPill.visibility = View.GONE
+            }
+        }
     }
 
     private fun updateAmplitudeVisuals(rawLevel: Float) {
-        if (!::levelBarFill.isInitialized) return
+        if (!::waveformView.isInitialized) return
         val clamped = rawLevel.coerceIn(0f, 1f)
-        val fillWeight = 0.04f + (clamped * 0.96f)
-        val fillParams = levelBarFill.layoutParams as LinearLayout.LayoutParams
-        fillParams.weight = fillWeight
-        levelBarFill.layoutParams = fillParams
+        waveformView.pushAmplitude(clamped)
 
-        val spacer = levelBarTrack.getChildAt(1)
-        val spacerParams = spacer.layoutParams as LinearLayout.LayoutParams
-        spacerParams.weight = (1f - fillWeight).coerceAtLeast(0f)
-        spacer.layoutParams = spacerParams
-
-        val dotScale = 0.9f + (clamped * 0.45f)
+        val dotScale = 0.92f + (clamped * 0.42f)
         indicatorDot.scaleX = dotScale
         indicatorDot.scaleY = dotScale
+    }
+
+    private fun createUtilityButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            isClickable = true
+            isFocusable = true
+            background = rippleRoundedRect(
+                fillColor = Color.TRANSPARENT,
+                rippleColor = COLOR_UTILITY_RIPPLE,
+                radiusPx = dp(8).toFloat(),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1f,
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun returnToPreviousIme() {
@@ -526,15 +822,10 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun formatElapsed(seconds: Float): String {
-        val clamped = seconds.coerceAtLeast(0f)
-        return if (clamped < 60f) {
-            String.format(Locale.US, "%.1fs", clamped)
-        } else {
-            val totalSeconds = clamped.toInt()
-            val minutes = totalSeconds / 60
-            val remainderSeconds = totalSeconds % 60
-            String.format(Locale.US, "%d:%02d", minutes, remainderSeconds)
-        }
+        val totalSeconds = seconds.coerceAtLeast(0f).toInt()
+        val minutes = totalSeconds / 60
+        val remainderSeconds = totalSeconds % 60
+        return String.format(Locale.US, "%d:%02d", minutes, remainderSeconds)
     }
 
     private fun dp(value: Int): Int {
@@ -556,17 +847,107 @@ class VoiceImeService : InputMethodService() {
         }
     }
 
-    private class ChunkPipeline {
+    private fun rippleRoundedRect(
+        fillColor: Int,
+        rippleColor: Int,
+        radiusPx: Float,
+        strokeColor: Int? = null,
+    ): RippleDrawable {
+        val content = roundedRect(fillColor, radiusPx, strokeColor)
+        val mask = roundedRect(Color.WHITE, radiusPx)
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    /**
+     * Custom 19-bar smooth animated waveform view responding to live microphone amplitude.
+     */
+    private class WaveformView(context: Context) : View(context) {
+        private val barCount = 19
+        private val barLevels = FloatArray(barCount) { MIN_LEVEL }
+        private val rect = RectF()
+        private var phase = 0f
+
+        private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = COLOR_WAVEFORM_ACTIVE
+        }
+        private val idlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = COLOR_WAVEFORM_IDLE
+        }
+
+        fun reset() {
+            for (i in 0 until barCount) {
+                barLevels[i] = MIN_LEVEL
+            }
+            phase = 0f
+            invalidate()
+        }
+
+        fun pushAmplitude(amplitude: Float) {
+            val clamped = amplitude.coerceIn(0f, 1f)
+            phase += 0.55f
+            val center = (barCount - 1) / 2f
+
+            for (i in 0 until barCount) {
+                val distNorm = abs(i - center) / center
+                // Smooth bell-curve envelope so center bars rise taller than edges
+                val envelope = 1f - (distNorm * distNorm * 0.65f)
+                val wave = 0.72f + 0.28f * sin(phase + i * 0.75f)
+                val target = max(MIN_LEVEL, clamped * envelope * wave)
+                // Fast attack, smooth decay
+                val current = barLevels[i]
+                barLevels[i] = if (target > current) {
+                    current + (target - current) * 0.65f
+                } else {
+                    current + (target - current) * 0.28f
+                }
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val barSpacing = w / (barCount * 2f)
+            val barWidth = (barSpacing * 0.92f).coerceAtLeast(3f)
+            val totalSpan = barCount * barWidth + (barCount - 1) * barSpacing
+            val startX = (w - totalSpan) / 2f
+            val centerY = h / 2f
+            val cornerRadius = barWidth / 2f
+
+            for (i in 0 until barCount) {
+                val level = barLevels[i].coerceIn(MIN_LEVEL, 1f)
+                val barHeight = (h * (0.14f + 0.82f * level)).coerceAtLeast(barWidth)
+                val left = startX + i * (barWidth + barSpacing)
+                val top = centerY - barHeight / 2f
+                rect.set(left, top, left + barWidth, top + barHeight)
+                val paint = if (level > 0.14f) activePaint else idlePaint
+                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
+            }
+        }
+
+        companion object {
+            private const val MIN_LEVEL = 0.06f
+        }
+    }
+
+    private class ChunkPipeline(seededParts: List<String> = emptyList()) {
         val channel = Channel<FloatArray>(Channel.UNLIMITED)
         val enqueuedChunks = AtomicInteger(0)
-        val completedChunks = AtomicInteger(0)
-        val transcriptParts = mutableListOf<String>()
+        val inFlightChunks = AtomicInteger(0)
+        val completedChunks = AtomicInteger(seededParts.size)
+        val transcriptParts = seededParts.toMutableList()
         var lastError: Throwable? = null
         var consumerJob: Job? = null
 
         fun enqueue(samples: FloatArray) {
             if (samples.isEmpty()) return
             enqueuedChunks.incrementAndGet()
+            inFlightChunks.incrementAndGet()
             channel.trySend(samples)
         }
 
@@ -583,19 +964,32 @@ class VoiceImeService : InputMethodService() {
 
     companion object {
         private const val MIN_TAIL_SECONDS = 0.25f
+        private const val GRACE_TIMEOUT_MS = 45_000L
+        private const val DRAFT_TTL_MS = 120_000L
+
         private val NO_SPACE_AFTER_CHARS = charArrayOf(
             '(', '[', '{', '"', '\'', '\u201C', '\u2018', '/', '-',
         )
 
-        private const val COLOR_BG = 0xFF10131A.toInt()
-        private const val COLOR_SURFACE_VARIANT = 0xFF1F2534.toInt()
-        private const val COLOR_BORDER = 0xFF2B3245.toInt()
-        private const val COLOR_CANCEL_BG = 0xFF1D2230.toInt()
-        private const val COLOR_ACCENT_BLUE = 0xFF3B82F6.toInt()
-        private const val COLOR_ACCENT_GREEN = 0xFF34D399.toInt()
-        private const val COLOR_RECORDING = 0xFFEF4444.toInt()
+        private const val COLOR_BG = 0xFF0E1219.toInt()
+        private const val COLOR_BORDER = 0xFF252D3D.toInt()
+        private const val COLOR_CANVAS_BG = 0xFF161C28.toInt()
+        private const val COLOR_CANVAS_BORDER = 0xFF2B3548.toInt()
+        private const val COLOR_CANVAS_RIPPLE = 0x3338BDF8
+        private const val COLOR_UTILITY_RIPPLE = 0x2694A3B8
+
+        private const val COLOR_LIVE_DOT = 0xFF2DD4BF.toInt()
+        private const val COLOR_WAVEFORM_ACTIVE = 0xFF38BDF8.toInt()
+        private const val COLOR_WAVEFORM_IDLE = 0xFF334155.toInt()
+
+        private const val COLOR_PILL_ACTIVE_BG = 0xFF172B4D.toInt()
+        private const val COLOR_PILL_ACTIVE_BORDER = 0xFF2563EB.toInt()
+        private const val COLOR_PILL_MUTED_BG = 0xFF1B2230.toInt()
+        private const val COLOR_ACCENT_BLUE_TEXT = 0xFF60A5FA.toInt()
+
         private const val COLOR_WARNING = 0xFFFBBF24.toInt()
         private const val COLOR_TEXT_PRIMARY = 0xFFF1F5F9.toInt()
         private const val COLOR_TEXT_SECONDARY = 0xFF94A3B8.toInt()
+        private const val COLOR_TEXT_MUTED = 0xFF64748B.toInt()
     }
 }

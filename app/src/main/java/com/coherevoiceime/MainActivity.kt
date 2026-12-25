@@ -84,6 +84,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.coherevoiceime.asr.CohereRecognizerManager
 import com.coherevoiceime.asr.ModelAvailability
+import com.coherevoiceime.asr.SeamPunctuator
 import com.coherevoiceime.audio.AudioRecorder
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -150,6 +151,7 @@ private fun CohereVoiceSetupScreen() {
     var modelLoadError by remember { mutableStateOf<String?>(null) }
 
     var isTranscribing by remember { mutableStateOf(false) }
+    var inFlightParts by remember { mutableIntStateOf(0) }
     var completedParts by remember { mutableIntStateOf(0) }
     var transcript by remember { mutableStateOf("") }
     var latencyMs by remember { mutableStateOf<Long?>(null) }
@@ -178,6 +180,7 @@ private fun CohereVoiceSetupScreen() {
         modelLoadError = null
         scope.launch {
             val result = CohereRecognizerManager.ensureLoaded(context.applicationContext)
+            SeamPunctuator.ensureLoaded(context.applicationContext)
             isModelLoading = false
             result.fold(
                 onSuccess = {
@@ -207,6 +210,7 @@ private fun CohereVoiceSetupScreen() {
         audioRecorder.cancelRecording()
         finishingSession.set(false)
         isTranscribing = false
+        inFlightParts = 0
         completedParts = 0
     }
 
@@ -215,6 +219,7 @@ private fun CohereVoiceSetupScreen() {
         errorMessage = null
         transcript = ""
         latencyMs = null
+        inFlightParts = 0
         completedParts = 0
 
         val pipeline = MainChunkPipeline()
@@ -228,7 +233,10 @@ private fun CohereVoiceSetupScreen() {
                         val partText = output.text.trim()
                         if (partText.isNotEmpty()) {
                             pipeline.transcriptParts.add(partText)
-                            transcript = pipeline.transcriptParts.joinToString(" ")
+                            transcript = SeamPunctuator.stitch(
+                                context.applicationContext,
+                                pipeline.transcriptParts.toList(),
+                            )
                         }
                         completedParts = pipeline.completedChunks.incrementAndGet()
                     },
@@ -236,6 +244,7 @@ private fun CohereVoiceSetupScreen() {
                         pipeline.lastError = throwable
                     },
                 )
+                inFlightParts = pipeline.inFlightChunks.decrementAndGet().coerceAtLeast(0)
             }
         }
         activePipeline = pipeline
@@ -246,6 +255,11 @@ private fun CohereVoiceSetupScreen() {
             },
             onChunkReady = { chunk ->
                 pipeline.enqueue(chunk)
+                view.post {
+                    if (activePipeline === pipeline && !finishingSession.get()) {
+                        inFlightParts = pipeline.inFlightChunks.get()
+                    }
+                }
             },
         )
         if (!started) {
@@ -258,7 +272,6 @@ private fun CohereVoiceSetupScreen() {
     fun stopDictationSession() {
         if (!finishingSession.compareAndSet(false, true)) return
 
-        performCrispHaptic(view)
         val pipeline = activePipeline
         val tailSamples = audioRecorder.stopRecording()
 
@@ -277,6 +290,7 @@ private fun CohereVoiceSetupScreen() {
 
         if (shouldTranscribeTail) {
             pipeline.enqueue(tailSamples)
+            inFlightParts = pipeline.inFlightChunks.get()
         }
         pipeline.close()
 
@@ -293,11 +307,14 @@ private fun CohereVoiceSetupScreen() {
         scope.launch {
             try {
                 pipeline.consumerJob?.join()
-                val joined = pipeline.transcriptParts.joinToString(" ").trim()
-                transcript = joined
+                val stitched = SeamPunctuator.stitch(
+                    context.applicationContext,
+                    pipeline.transcriptParts.toList(),
+                )
+                transcript = stitched
                 latencyMs = pipeline.totalLatencyMs
                 errorMessage = when {
-                    joined.isNotBlank() -> null
+                    stitched.isNotBlank() -> null
                     pipeline.lastError != null -> pipeline.lastError?.message ?: "Transcription failed."
                     else -> "No speech detected."
                 }
@@ -306,6 +323,7 @@ private fun CohereVoiceSetupScreen() {
                     activePipeline = null
                 }
                 isTranscribing = false
+                inFlightParts = 0
                 completedParts = 0
                 finishingSession.set(false)
             }
@@ -395,6 +413,7 @@ private fun CohereVoiceSetupScreen() {
                 isTranscribing = isTranscribing,
                 elapsedSeconds = elapsedSeconds,
                 amplitude = amplitude,
+                inFlightParts = inFlightParts,
                 completedParts = completedParts,
                 onToggleTalk = {
                     if (isRecording) {
@@ -645,6 +664,7 @@ private fun TapToTalkCard(
     isTranscribing: Boolean,
     elapsedSeconds: Float,
     amplitude: Float,
+    inFlightParts: Int,
     completedParts: Int,
     onToggleTalk: () -> Unit,
     onCancelRecording: () -> Unit,
@@ -683,18 +703,40 @@ private fun TapToTalkCard(
         ) {
             Text(
                 text = when {
-                    isTranscribing -> "Transcribing…"
-                    isRecording && completedParts > 0 -> {
-                        val partLabel = if (completedParts == 1) "1 part ready" else "$completedParts parts ready"
-                        "Listening ($partLabel) — Tap to Stop"
-                    }
-                    isRecording -> "Listening — Tap to Stop & Transcribe"
+                    isTranscribing -> "Finishing…"
+                    isRecording -> "Listening — Tap to Stop & Insert"
                     else -> "Tap to Talk"
                 },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
+
+            if (isRecording && (inFlightParts > 0 || completedParts > 0)) {
+                val isChunkActive = inFlightParts > 0
+                val pillText = if (isChunkActive) {
+                    "Transcribing part ${completedParts + 1}…"
+                } else if (completedParts == 1) {
+                    "1 part saved"
+                } else {
+                    "$completedParts parts saved"
+                }
+                Text(
+                    text = pillText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isChunkActive) Color(0xFF60A5FA) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isChunkActive) Color(0xFF172B4D) else MaterialTheme.colorScheme.surfaceVariant)
+                        .border(
+                            1.dp,
+                            if (isChunkActive) Color(0xFF2563EB) else MaterialTheme.colorScheme.outline,
+                            RoundedCornerShape(10.dp),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
 
             Box(
                 contentAlignment = Alignment.Center,
@@ -863,6 +905,7 @@ private fun TranscriptCard(
 private class MainChunkPipeline {
     val channel = Channel<FloatArray>(Channel.UNLIMITED)
     val enqueuedChunks = AtomicInteger(0)
+    val inFlightChunks = AtomicInteger(0)
     val completedChunks = AtomicInteger(0)
     val transcriptParts = mutableListOf<String>()
     var totalLatencyMs: Long = 0L
@@ -872,6 +915,7 @@ private class MainChunkPipeline {
     fun enqueue(samples: FloatArray) {
         if (samples.isEmpty()) return
         enqueuedChunks.incrementAndGet()
+        inFlightChunks.incrementAndGet()
         channel.trySend(samples)
     }
 

@@ -12,11 +12,20 @@ android {
         applicationId = "com.coherevoiceime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug-signing.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
         }
     }
 
@@ -44,7 +53,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("onnx", "data", "ort", "txt")
+        noCompress += listOf("onnx", "data", "ort", "txt", "vocab")
     }
 
     val hasSherpaAar = file("libs")

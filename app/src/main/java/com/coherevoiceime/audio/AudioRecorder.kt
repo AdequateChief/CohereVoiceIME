@@ -244,13 +244,14 @@ class AudioRecorder(
                     val silenceDurationSeconds = continuousSilenceSamples.toFloat() / SAMPLE_RATE.toFloat()
 
                     val naturalPauseSplit =
-                        chunkDurationSeconds >= NATURAL_PAUSE_MIN_CHUNK_SECONDS &&
+                        chunkDurationSeconds >= MIN_CHUNK_SECONDS &&
+                            chunkDurationSeconds < SOFT_SPLIT_SECONDS &&
                             speechDetectedInChunk &&
                             silenceDurationSeconds >= NATURAL_PAUSE_SILENCE_SECONDS
 
                     val softBreathPauseSplit =
-                        chunkDurationSeconds >= SOFT_PAUSE_MIN_CHUNK_SECONDS &&
-                            silenceDurationSeconds >= SOFT_PAUSE_SILENCE_SECONDS
+                        chunkDurationSeconds >= SOFT_SPLIT_SECONDS &&
+                            silenceDurationSeconds >= SOFT_SPLIT_SILENCE_SECONDS
 
                     when {
                         naturalPauseSplit || softBreathPauseSplit -> {
@@ -475,10 +476,10 @@ class AudioRecorder(
 
         const val SPEECH_RMS_THRESHOLD = 0.015f
         const val SILENCE_RMS_THRESHOLD = 0.012f
-        private const val NATURAL_PAUSE_MIN_CHUNK_SECONDS = 8.0f
-        private const val NATURAL_PAUSE_SILENCE_SECONDS = 0.9f
-        private const val SOFT_PAUSE_MIN_CHUNK_SECONDS = 25.0f
-        private const val SOFT_PAUSE_SILENCE_SECONDS = 0.35f
+        private const val MIN_CHUNK_SECONDS = 8.0f
+        private const val NATURAL_PAUSE_SILENCE_SECONDS = 4.0f
+        private const val SOFT_SPLIT_SECONDS = 25.0f
+        private const val SOFT_SPLIT_SILENCE_SECONDS = 0.7f
 
         /**
          * Returns true if any 50 ms frame in [samples] reaches [SPEECH_RMS_THRESHOLD].

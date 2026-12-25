@@ -3,6 +3,8 @@ app/src/main/assets/cohere-nano/*.onnx
 app/src/main/assets/cohere-nano/*.onnx.data
 app/src/main/assets/cohere-nano/*.data
 app/src/main/assets/cohere-nano/tokens.txt
+app/src/main/assets/punct-en/*.onnx
+app/src/main/assets/punct-en/*.vocab
 
 # Native sherpa-onnx libraries built from source in CI
 app/src/main/jniLibs/
@@ -42,9 +44,10 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# Keystore files
+# Keystore files (keep persistent debug-signing.keystore tracked for in-place APK upgrades)
 *.jks
 *.keystore
+!app/debug-signing.keystore
 
 # macOS / OS files
 .DS_Store

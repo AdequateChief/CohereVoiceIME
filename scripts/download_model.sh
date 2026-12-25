@@ -44,5 +44,40 @@ for file in "${REQUIRED_FILES[@]}"; do
 done
 
 echo
-echo "Done. Installed model files in ${TARGET_DIR}:"
+echo "Done. Installed ASR model files in ${TARGET_DIR}:"
 ls -lh "${TARGET_DIR}"
+
+# Download official k2-fsa English online punctuation model for seam stitching
+PUNCT_TARGET_DIR="${PROJECT_ROOT}/app/src/main/assets/punct-en"
+PUNCT_ARCHIVE_NAME="sherpa-onnx-online-punct-en-2024-08-06.tar.bz2"
+PUNCT_EXTRACT_DIR_NAME="sherpa-onnx-online-punct-en-2024-08-06"
+PUNCT_ARCHIVE_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/${PUNCT_ARCHIVE_NAME}"
+PUNCT_REQUIRED_FILES=(
+    "model.int8.onnx"
+    "bpe.vocab"
+)
+
+mkdir -p "${PUNCT_TARGET_DIR}"
+
+echo
+echo "Downloading official k2-fsa English online punctuation archive:"
+echo "  ${PUNCT_ARCHIVE_URL}"
+echo
+curl -fSL --progress-bar -o "${TMP_DIR}/${PUNCT_ARCHIVE_NAME}" "${PUNCT_ARCHIVE_URL}"
+
+echo
+echo "Extracting ${PUNCT_ARCHIVE_NAME}..."
+tar -xjf "${TMP_DIR}/${PUNCT_ARCHIVE_NAME}" -C "${TMP_DIR}"
+
+for file in "${PUNCT_REQUIRED_FILES[@]}"; do
+    src="${TMP_DIR}/${PUNCT_EXTRACT_DIR_NAME}/${file}"
+    if [[ ! -s "${src}" ]]; then
+        echo "ERROR: Expected punctuation file missing or empty in archive: ${src}" >&2
+        exit 1
+    fi
+    mv -f "${src}" "${PUNCT_TARGET_DIR}/${file}"
+done
+
+echo
+echo "Done. Installed punctuation model files in ${PUNCT_TARGET_DIR}:"
+ls -lh "${PUNCT_TARGET_DIR}"
