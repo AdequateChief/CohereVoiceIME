@@ -68,6 +68,10 @@ class VoiceImeService : InputMethodService() {
     private var pendingDraftPackageName: String? = null
     private var pendingDraftTimestampMs: Long = 0L
 
+    private var pendingCommitText: String? = null
+    private var pendingCommitPackageName: String? = null
+    private var pendingCommitTimestampMs: Long = 0L
+
     @Volatile
     private var lastSpeechTimestampMs: Long = 0L
 
@@ -335,9 +339,25 @@ class VoiceImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         cancelGraceTimer()
-        hideFloatingOverlay()
 
         val incomingPackage = info?.packageName
+
+        // Auto-commit any ready-to-insert transcript finished from the floating orb while scrolled away.
+        val readyText = pendingCommitText
+        if (readyText != null) {
+            if (isPendingCommitValidFor(incomingPackage)) {
+                clearPendingCommit()
+                hideFloatingOverlay()
+                commitWithSmartLeadingSpace(readyText)
+                returnToPreviousIme()
+                return
+            } else {
+                // Different app or expired (> 2 min): discard pending commit cleanly.
+                clearPendingCommit()
+            }
+        }
+
+        hideFloatingOverlay()
 
         // If already listening live in the same app (e.g., user scrolled chat and tapped back),
         // seamlessly reattach UI without restarting mic or re-firing mic-ready haptic.
@@ -409,6 +429,12 @@ class VoiceImeService : InputMethodService() {
                 startFlowObservers()
             }
             startGraceTimer()
+        } else if (pendingCommitText != null || (finishingSession.get() && ::floatingOverlay.isInitialized && floatingOverlay.isShowing)) {
+            // Keep the finishing / ready-to-insert floating orb visible while scrolled away.
+            elapsedObserverJob?.cancel()
+            elapsedObserverJob = null
+            amplitudeObserverJob?.cancel()
+            amplitudeObserverJob = null
         } else {
             hideFloatingOverlay()
             elapsedObserverJob?.cancel()
@@ -428,6 +454,7 @@ class VoiceImeService : InputMethodService() {
             screenOffReceiverRegistered = false
         }
         cancelGraceTimer()
+        clearPendingCommit()
         hideFloatingOverlay()
         stopActiveJobsAndRecording(clearDraft = true)
         MicForegroundService.stop(applicationContext)
@@ -606,6 +633,21 @@ class VoiceImeService : InputMethodService() {
         pendingDraftTimestampMs = 0L
     }
 
+    private fun isPendingCommitValidFor(packageName: String?): Boolean {
+        if (pendingCommitText.isNullOrEmpty()) return false
+        val ageMs = SystemClock.elapsedRealtime() - pendingCommitTimestampMs
+        if (ageMs < 0L || ageMs > DRAFT_TTL_MS) return false
+        return pendingCommitPackageName == null ||
+            packageName == null ||
+            pendingCommitPackageName == packageName
+    }
+
+    private fun clearPendingCommit() {
+        pendingCommitText = null
+        pendingCommitPackageName = null
+        pendingCommitTimestampMs = 0L
+    }
+
     private fun createChunkPipeline(seededParts: List<String> = emptyList()): ChunkPipeline {
         val pipeline = ChunkPipeline(seededParts)
         pipeline.consumerJob = serviceScope.launch {
@@ -676,24 +718,96 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun onFinishRequested() {
-        if (currentInputConnection != null) {
+        if (isInputViewShown && currentInputConnection != null) {
             onFinishCanvasClicked()
-        } else {
-            // Host chat app unfocused the text box while scrolled: keep the live session intact,
-            // collapse the action pill, try popping the voice panel back up, and show a brief
-            // "Tap text box" hint if still hidden so zero dictation is ever lost.
-            if (::floatingOverlay.isInitialized) {
-                floatingOverlay.collapse()
+            return
+        }
+
+        // Scrolled away on the floating orb: stop recording immediately, finish transcribing
+        // and stitching in the background, then auto-insert as soon as the text box is focused.
+        if (!finishingSession.compareAndSet(false, true)) return
+
+        cancelGraceTimer()
+        clearPendingDraft()
+        clearPendingCommit()
+        elapsedObserverJob?.cancel()
+        elapsedObserverJob = null
+        amplitudeObserverJob?.cancel()
+        amplitudeObserverJob = null
+
+        val pipeline = activePipeline
+        val savedPackage = activePackageName
+        val tailSamples = audioRecorder.stopRecording()
+        MicForegroundService.stop(applicationContext)
+
+        if (pipeline == null) {
+            finishingSession.set(false)
+            hideFloatingOverlay()
+            return
+        }
+
+        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0 || pipeline.transcriptParts.isNotEmpty()
+        val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
+        val shouldTranscribeTail = tailSamples.isNotEmpty() && (
+            !hasPriorChunks ||
+                (tailDurationSeconds >= MIN_TAIL_SECONDS && AudioRecorder.hasSpeech(tailSamples))
+            )
+
+        if (shouldTranscribeTail) {
+            pipeline.enqueue(tailSamples)
+        }
+        pipeline.close()
+
+        if (pipeline.enqueuedChunks.get() == 0 && pipeline.transcriptParts.isEmpty()) {
+            activePipeline = null
+            finishingSession.set(false)
+            hideFloatingOverlay()
+            return
+        }
+
+        if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+            floatingOverlay.showFinishingState()
+        }
+
+        finalizeJob = serviceScope.launch {
+            var readyStitched: String? = null
+            try {
+                pipeline.consumerJob?.join()
+                val stitched = SeamPunctuator.stitch(applicationContext, pipeline.transcriptParts)
+                if (stitched.isNotEmpty()) {
+                    readyStitched = stitched
+                }
+            } finally {
+                if (activePipeline === pipeline) {
+                    activePipeline = null
+                }
+                finishingSession.set(false)
             }
-            requestShowSelf(0)
-            if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
-                floatingOverlay.showTapTextBoxHint()
+
+            val text = readyStitched
+            if (!text.isNullOrEmpty()) {
+                if (isInputViewShown && currentInputConnection != null) {
+                    hideFloatingOverlay()
+                    commitWithSmartLeadingSpace(text)
+                    returnToPreviousIme()
+                } else {
+                    pendingCommitText = text
+                    pendingCommitPackageName = savedPackage
+                    pendingCommitTimestampMs = SystemClock.elapsedRealtime()
+                    if (::floatingOverlay.isInitialized && floatingOverlay.isShowing) {
+                        floatingOverlay.showReadyToInsertState()
+                    }
+                    requestShowSelf(0)
+                }
+            } else {
+                hideFloatingOverlay()
             }
         }
     }
 
     private fun onDismissRequested() {
         cancelGraceTimer()
+        clearPendingCommit()
         stopActiveJobsAndRecording(clearDraft = true)
     }
 
@@ -831,6 +945,7 @@ class VoiceImeService : InputMethodService() {
         MicForegroundService.stop(applicationContext)
         if (clearDraft) {
             clearPendingDraft()
+            clearPendingCommit()
         }
     }
 

@@ -42,16 +42,24 @@ internal class FloatingListeningOverlay(
     private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private enum class OverlayState {
+        LISTENING,
+        FINISHING,
+        READY_TO_INSERT,
+    }
+
     private var overlayView: LinearLayout? = null
     private var mainRow: LinearLayout? = null
     private var orbView: OrbView? = null
     private var actionPill: LinearLayout? = null
+    private var readyPill: LinearLayout? = null
     private var hintBanner: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private var orbX: Int = 0
     private var orbY: Int = 0
     private var isExpanded: Boolean = false
+    private var overlayState: OverlayState = OverlayState.LISTENING
 
     private val hideHintRunnable = Runnable {
         hideTapTextBoxHint()
@@ -66,6 +74,7 @@ internal class FloatingListeningOverlay(
         completedChunks: Int,
     ): Boolean {
         if (overlayView != null && isShowing) {
+            setListeningVisualState()
             updateElapsed(elapsedSeconds)
             updatePartStatus(inFlightChunks, completedChunks)
             return true
@@ -83,6 +92,7 @@ internal class FloatingListeningOverlay(
         orbX = clampOrbX(savedOrbX ?: defaultX, screenW)
         orbY = clampOrbY(savedOrbY ?: defaultY, screenH)
         isExpanded = false
+        overlayState = OverlayState.LISTENING
 
         val view = buildOverlayView()
         val params = WindowManager.LayoutParams(
@@ -118,6 +128,7 @@ internal class FloatingListeningOverlay(
         val view = overlayView ?: run {
             isShowing = false
             isExpanded = false
+            overlayState = OverlayState.LISTENING
             return
         }
         clearReferences()
@@ -133,17 +144,17 @@ internal class FloatingListeningOverlay(
     }
 
     fun updateElapsed(seconds: Float) {
-        if (!isShowing) return
+        if (!isShowing || overlayState != OverlayState.LISTENING) return
         orbView?.setElapsedText(formatElapsed(seconds))
     }
 
     fun updateAmplitude(rawLevel: Float) {
-        if (!isShowing) return
+        if (!isShowing || overlayState != OverlayState.LISTENING) return
         orbView?.pushAmplitude(rawLevel)
     }
 
     fun updatePartStatus(inFlightChunks: Int, completedChunks: Int) {
-        if (!isShowing) return
+        if (!isShowing || overlayState != OverlayState.LISTENING) return
         orbView?.setPartStatus(inFlightChunks, completedChunks)
     }
 
@@ -152,8 +163,36 @@ internal class FloatingListeningOverlay(
         setExpanded(false)
     }
 
-    fun showTapTextBoxHint() {
+    fun showFinishingState() {
         if (!isShowing) return
+        mainHandler.removeCallbacks(hideHintRunnable)
+        overlayState = OverlayState.FINISHING
+        isExpanded = false
+        actionPill?.visibility = View.GONE
+        readyPill?.visibility = View.GONE
+        orbView?.setMode(OrbView.Mode.FINISHING)
+        hintBanner?.let { banner ->
+            banner.text = "Finishing…"
+            banner.setTextColor(COLOR_RING_MID)
+            banner.visibility = View.VISIBLE
+        }
+        syncWindowPosition()
+    }
+
+    fun showReadyToInsertState() {
+        if (!isShowing) return
+        mainHandler.removeCallbacks(hideHintRunnable)
+        overlayState = OverlayState.READY_TO_INSERT
+        isExpanded = false
+        actionPill?.visibility = View.GONE
+        hintBanner?.visibility = View.GONE
+        readyPill?.visibility = View.VISIBLE
+        orbView?.setMode(OrbView.Mode.READY)
+        syncWindowPosition()
+    }
+
+    fun showTapTextBoxHint() {
+        if (!isShowing || overlayState != OverlayState.LISTENING) return
         mainHandler.removeCallbacks(hideHintRunnable)
         if (isExpanded) {
             isExpanded = false
@@ -161,14 +200,27 @@ internal class FloatingListeningOverlay(
         }
         hintBanner?.let { banner ->
             banner.text = "Tap text box"
+            banner.setTextColor(COLOR_TEXT_PRIMARY)
             banner.visibility = View.VISIBLE
         }
         syncWindowPosition()
         mainHandler.postDelayed(hideHintRunnable, HINT_DURATION_MS)
     }
 
+    private fun setListeningVisualState() {
+        mainHandler.removeCallbacks(hideHintRunnable)
+        overlayState = OverlayState.LISTENING
+        isExpanded = false
+        actionPill?.visibility = View.GONE
+        readyPill?.visibility = View.GONE
+        hintBanner?.visibility = View.GONE
+        orbView?.setMode(OrbView.Mode.LISTENING)
+        syncWindowPosition()
+    }
+
     private fun hideTapTextBoxHint() {
         val banner = hintBanner ?: return
+        if (overlayState != OverlayState.LISTENING) return
         if (banner.visibility != View.GONE) {
             banner.visibility = View.GONE
             if (isShowing) {
@@ -178,10 +230,12 @@ internal class FloatingListeningOverlay(
     }
 
     private fun toggleExpanded() {
+        if (overlayState != OverlayState.LISTENING) return
         setExpanded(!isExpanded)
     }
 
     private fun setExpanded(expanded: Boolean) {
+        if (overlayState != OverlayState.LISTENING) return
         if (isExpanded == expanded) return
         isExpanded = expanded
         if (expanded) {
@@ -228,6 +282,11 @@ internal class FloatingListeningOverlay(
             visibility = View.GONE
         }
         actionPill = pill
+
+        val ready = buildReadyPill().apply {
+            visibility = View.GONE
+        }
+        readyPill = ready
 
         row.addView(orb)
         row.addView(pill)
@@ -332,6 +391,67 @@ internal class FloatingListeningOverlay(
         return pill
     }
 
+    private fun buildReadyPill(): LinearLayout {
+        val pill = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(8).toFloat()
+            background = roundedRect(
+                fillColor = COLOR_PILL_BG,
+                radiusPx = dp(22).toFloat(),
+                strokeColor = COLOR_FINISH_BORDER,
+            )
+            setPadding(dp(12), dp(5), dp(5), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val label = TextView(appContext).apply {
+            text = "Tap text box"
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextColor(COLOR_FINISH_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginEnd = dp(8)
+            }
+        }
+
+        val discardBtn = TextView(appContext).apply {
+            text = "✕"
+            contentDescription = "Discard ready dictation"
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextColor(COLOR_CANCEL_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isClickable = true
+            isFocusable = false
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = rippleRoundedRect(
+                fillColor = COLOR_CANCEL_BG,
+                rippleColor = COLOR_CANCEL_RIPPLE,
+                radiusPx = dp(15).toFloat(),
+                strokeColor = COLOR_CANCEL_BORDER,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { onDismissClicked() }
+        }
+
+        pill.addView(label)
+        pill.addView(discardBtn)
+        return pill
+    }
+
     private fun attachOrbTouchHandler(orb: OrbView) {
         val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
         var downRawX = 0f
@@ -359,7 +479,7 @@ internal class FloatingListeningOverlay(
                             isExpanded = false
                             actionPill?.visibility = View.GONE
                         }
-                        if (hintBanner?.visibility == View.VISIBLE) {
+                        if (overlayState == OverlayState.LISTENING && hintBanner?.visibility == View.VISIBLE) {
                             mainHandler.removeCallbacks(hideHintRunnable)
                             hintBanner?.visibility = View.GONE
                         }
@@ -377,7 +497,9 @@ internal class FloatingListeningOverlay(
                 MotionEvent.ACTION_UP -> {
                     if (!isDragging) {
                         view.performClick()
-                        toggleExpanded()
+                        if (overlayState == OverlayState.LISTENING) {
+                            toggleExpanded()
+                        }
                     }
                     isDragging = false
                     true
@@ -395,7 +517,6 @@ internal class FloatingListeningOverlay(
         val root = overlayView ?: return
         val row = mainRow ?: return
         val orb = orbView ?: return
-        val pill = actionPill ?: return
         val params = layoutParams ?: return
         if (!isShowing) return
 
@@ -408,56 +529,67 @@ internal class FloatingListeningOverlay(
         orbY = clampOrbY(orbY, screenH)
 
         val onRightHalf = (orbX + orbSlotSize / 2) >= (screenW / 2)
+        val activePill: LinearLayout? = when {
+            overlayState == OverlayState.READY_TO_INSERT -> readyPill
+            overlayState == OverlayState.LISTENING && isExpanded -> actionPill
+            else -> null
+        }
 
-        if (isExpanded) {
+        if (activePill != null) {
             root.gravity = Gravity.START
-            val pillLp = (pill.layoutParams as? LinearLayout.LayoutParams)
+            val pillLp = (activePill.layoutParams as? LinearLayout.LayoutParams)
                 ?: LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 )
 
             if (onRightHalf) {
-                if (row.getChildAt(0) !== pill) {
+                if (row.childCount != 2 || row.getChildAt(0) !== activePill || row.getChildAt(1) !== orb) {
                     row.removeAllViews()
-                    row.addView(pill)
+                    row.addView(activePill)
                     row.addView(orb)
                 }
                 pillLp.marginStart = 0
                 pillLp.marginEnd = pillGap
             } else {
-                if (row.getChildAt(0) !== orb) {
+                if (row.childCount != 2 || row.getChildAt(0) !== orb || row.getChildAt(1) !== activePill) {
                     row.removeAllViews()
                     row.addView(orb)
-                    row.addView(pill)
+                    row.addView(activePill)
                 }
                 pillLp.marginStart = pillGap
                 pillLp.marginEnd = 0
             }
-            pill.layoutParams = pillLp
+            activePill.layoutParams = pillLp
 
             val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            pill.measure(unspecified, unspecified)
-            val pillW = pill.measuredWidth
+            activePill.measure(unspecified, unspecified)
+            val pillW = activePill.measuredWidth
             val totalW = orbSlotSize + pillGap + pillW
             val desiredX = if (onRightHalf) orbX - (pillW + pillGap) else orbX
             val maxX = (screenW - totalW - edgeMargin).coerceAtLeast(edgeMargin)
             params.x = desiredX.coerceIn(edgeMargin, maxX)
             params.y = orbY
-        } else if (hintBanner?.visibility == View.VISIBLE) {
-            val banner = hintBanner!!
-            root.gravity = if (onRightHalf) Gravity.END else Gravity.START
-            val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            banner.measure(unspecified, unspecified)
-            val windowW = max(orbSlotSize, banner.measuredWidth)
-            val desiredX = if (onRightHalf) orbX + orbSlotSize - windowW else orbX
-            val maxX = (screenW - windowW - edgeMargin).coerceAtLeast(edgeMargin)
-            params.x = desiredX.coerceIn(edgeMargin, maxX)
-            params.y = orbY
         } else {
-            root.gravity = Gravity.START
-            params.x = orbX
-            params.y = orbY
+            if (row.childCount != 1 || row.getChildAt(0) !== orb) {
+                row.removeAllViews()
+                row.addView(orb)
+            }
+            if (hintBanner?.visibility == View.VISIBLE) {
+                val banner = hintBanner!!
+                root.gravity = if (onRightHalf) Gravity.END else Gravity.START
+                val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                banner.measure(unspecified, unspecified)
+                val windowW = max(orbSlotSize, banner.measuredWidth)
+                val desiredX = if (onRightHalf) orbX + orbSlotSize - windowW else orbX
+                val maxX = (screenW - windowW - edgeMargin).coerceAtLeast(edgeMargin)
+                params.x = desiredX.coerceIn(edgeMargin, maxX)
+                params.y = orbY
+            } else {
+                root.gravity = Gravity.START
+                params.x = orbX
+                params.y = orbY
+            }
         }
 
         try {
@@ -492,10 +624,12 @@ internal class FloatingListeningOverlay(
         mainRow = null
         orbView = null
         actionPill = null
+        readyPill = null
         hintBanner = null
         layoutParams = null
         isShowing = false
         isExpanded = false
+        overlayState = OverlayState.LISTENING
     }
 
     private fun formatElapsed(seconds: Float): String {
@@ -540,6 +674,13 @@ internal class FloatingListeningOverlay(
      * centered live elapsed timer, and compact corner status badge.
      */
     private class OrbView(context: Context) : View(context) {
+        enum class Mode {
+            LISTENING,
+            FINISHING,
+            READY,
+        }
+
+        private var mode: Mode = Mode.LISTENING
         private var smoothedLevel: Float = 0f
         private var elapsedLabel: String = "0:00"
         private var inFlightChunks: Int = 0
@@ -576,6 +717,11 @@ internal class FloatingListeningOverlay(
             textSize = spF(13f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
+        private val statusGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            textSize = spF(24f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
         private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
@@ -587,6 +733,13 @@ internal class FloatingListeningOverlay(
             textAlign = Paint.Align.CENTER
             textSize = spF(10f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+
+        fun setMode(newMode: Mode) {
+            if (mode != newMode) {
+                mode = newMode
+                invalidate()
+            }
         }
 
         fun setElapsedText(text: String) {
@@ -629,18 +782,58 @@ internal class FloatingListeningOverlay(
             val cx = w / 2f
             val cy = h / 2f
             val orbRadius = (minOf(w, h) / 2f - dpF(4f)).coerceAtLeast(dpF(24f))
-            val t = smoothedLevel.coerceIn(0f, 1f)
-
-            val ringColor = if (t <= 0.5f) {
-                ColorUtils.blendARGB(COLOR_RING_IDLE, COLOR_RING_MID, t * 2f)
-            } else {
-                ColorUtils.blendARGB(COLOR_RING_MID, COLOR_RING_PEAK, (t - 0.5f) * 2f)
-            }
 
             // 1. Subtle drop shadow & dark elevated circular body (#141923)
             canvas.drawCircle(cx, cy + dpF(1.8f), orbRadius + dpF(0.8f), shadowPaint)
             canvas.drawCircle(cx, cy, orbRadius, bodyPaint)
             canvas.drawCircle(cx, cy, orbRadius - dpF(0.5f), innerBorderPaint)
+
+            when (mode) {
+                Mode.FINISHING -> {
+                    val ringStroke = dpF(2.8f)
+                    val ringRadius = orbRadius - (ringStroke / 2f)
+                    glowRingPaint.color = ColorUtils.setAlphaComponent(COLOR_RING_MID, 68)
+                    glowRingPaint.strokeWidth = ringStroke + dpF(4.4f)
+                    canvas.drawCircle(cx, cy, ringRadius, glowRingPaint)
+
+                    ringPaint.color = ColorUtils.setAlphaComponent(COLOR_RING_MID, 235)
+                    ringPaint.strokeWidth = ringStroke
+                    canvas.drawCircle(cx, cy, ringRadius, ringPaint)
+
+                    statusGlyphPaint.color = COLOR_RING_MID
+                    statusGlyphPaint.textSize = spF(20f)
+                    val fm = statusGlyphPaint.fontMetrics
+                    val baseline = cy - (fm.ascent + fm.descent) / 2f
+                    canvas.drawText("…", cx, baseline, statusGlyphPaint)
+                    return
+                }
+                Mode.READY -> {
+                    val ringStroke = dpF(3.0f)
+                    val ringRadius = orbRadius - (ringStroke / 2f)
+                    glowRingPaint.color = ColorUtils.setAlphaComponent(COLOR_RING_PEAK, 88)
+                    glowRingPaint.strokeWidth = ringStroke + dpF(5.0f)
+                    canvas.drawCircle(cx, cy, ringRadius, glowRingPaint)
+
+                    ringPaint.color = COLOR_RING_PEAK
+                    ringPaint.strokeWidth = ringStroke
+                    canvas.drawCircle(cx, cy, ringRadius, ringPaint)
+
+                    statusGlyphPaint.color = COLOR_RING_PEAK
+                    statusGlyphPaint.textSize = spF(24f)
+                    val fm = statusGlyphPaint.fontMetrics
+                    val baseline = cy - (fm.ascent + fm.descent) / 2f
+                    canvas.drawText("✓", cx, baseline, statusGlyphPaint)
+                    return
+                }
+                Mode.LISTENING -> Unit
+            }
+
+            val t = smoothedLevel.coerceIn(0f, 1f)
+            val ringColor = if (t <= 0.5f) {
+                ColorUtils.blendARGB(COLOR_RING_IDLE, COLOR_RING_MID, t * 2f)
+            } else {
+                ColorUtils.blendARGB(COLOR_RING_MID, COLOR_RING_PEAK, (t - 0.5f) * 2f)
+            }
 
             // 2. Reactive glowing outer ring
             val ringStroke = dpF(2.2f) + (t * dpF(2.0f))

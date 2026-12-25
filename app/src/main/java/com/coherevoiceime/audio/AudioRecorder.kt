@@ -18,8 +18,9 @@ import kotlin.math.sqrt
  *
  * Supports two modes:
  * - Unlimited pause-stitched mode (when `onChunkReady` is provided): keeps `AudioRecord`
- *   open continuously, slicing audio at natural pauses, breath pauses, or a 32s hard cap
- *   (splitting at the quietest 100ms window in the last 3s and carrying the tail forward).
+ *   open continuously, slicing audio at natural pauses (4.0s silence, fresh next chunk),
+ *   soft breath pauses (25s–32s + 0.7s silence, carrying 3.0s overlap), or a 32s hard cap
+ *   (splitting at the quietest 100ms window in the last 3s and carrying 3.0s overlap + tail).
  * - Single-chunk mode (when `onChunkReady` is null): captures up to [maxDurationSeconds]
  *   and invokes `onMaxDurationReached`.
  */
@@ -186,9 +187,9 @@ class AudioRecorder(
                         break
                     }
                     // Defensive fallback; hard split below normally keeps space available.
-                    val splitState = emitHardSplitChunk(session, onChunkReady)
-                    speechDetectedInChunk = splitState.speechDetected
-                    continuousSilenceSamples = splitState.trailingSilenceSamples
+                    emitHardSplitChunk(session, onChunkReady)
+                    speechDetectedInChunk = false
+                    continuousSilenceSamples = 0
                     continue
                 }
 
@@ -254,7 +255,7 @@ class AudioRecorder(
                             silenceDurationSeconds >= SOFT_SPLIT_SILENCE_SECONDS
 
                     when {
-                        naturalPauseSplit || softBreathPauseSplit -> {
+                        naturalPauseSplit -> {
                             if (!session.cancelled.get()) {
                                 val chunk = dst.copyOf(offset)
                                 session.sampleCount = 0
@@ -264,11 +265,25 @@ class AudioRecorder(
                                     .onFailure { Log.e(TAG, "onChunkReady callback threw", it) }
                             }
                         }
+                        softBreathPauseSplit -> {
+                            if (!session.cancelled.get()) {
+                                val chunk = dst.copyOf(offset)
+                                val overlapCount = minOf(offset, OVERLAP_SAMPLES)
+                                if (overlapCount > 0) {
+                                    System.arraycopy(dst, offset - overlapCount, dst, 0, overlapCount)
+                                }
+                                session.sampleCount = overlapCount
+                                speechDetectedInChunk = false
+                                continuousSilenceSamples = 0
+                                runCatching { onChunkReady(chunk) }
+                                    .onFailure { Log.e(TAG, "onChunkReady callback threw", it) }
+                            }
+                        }
                         offset >= HARD_SPLIT_SAMPLES -> {
                             if (!session.cancelled.get()) {
-                                val splitState = emitHardSplitChunk(session, onChunkReady)
-                                speechDetectedInChunk = splitState.speechDetected
-                                continuousSilenceSamples = splitState.trailingSilenceSamples
+                                emitHardSplitChunk(session, onChunkReady)
+                                speechDetectedInChunk = false
+                                continuousSilenceSamples = 0
                             }
                         }
                     }
@@ -304,30 +319,26 @@ class AudioRecorder(
         }
     }
 
-    private data class TailChunkState(
-        val speechDetected: Boolean,
-        val trailingSilenceSamples: Int,
-    )
-
     private fun emitHardSplitChunk(
         session: RecordingSession,
         onChunkReady: (FloatArray) -> Unit,
-    ): TailChunkState {
+    ) {
         val buffer = session.buffer
         val count = session.sampleCount
         val splitIndex = findLowestRmsSplitIndex(buffer, count)
         val prefix = buffer.copyOfRange(0, splitIndex)
-        val tailCount = (count - splitIndex).coerceAtLeast(0)
 
-        if (tailCount > 0) {
-            System.arraycopy(buffer, splitIndex, buffer, 0, tailCount)
+        val overlapCount = minOf(splitIndex, OVERLAP_SAMPLES)
+        val overlapStart = splitIndex - overlapCount
+        val carriedCount = (count - overlapStart).coerceAtLeast(0)
+
+        if (carriedCount > 0) {
+            System.arraycopy(buffer, overlapStart, buffer, 0, carriedCount)
         }
-        session.sampleCount = tailCount
+        session.sampleCount = carriedCount
 
         runCatching { onChunkReady(prefix) }
             .onFailure { Log.e(TAG, "onChunkReady callback threw on hard split", it) }
-
-        return analyzeTailState(buffer, tailCount)
     }
 
     private fun findLowestRmsSplitIndex(buffer: FloatArray, count: Int): Int {
@@ -355,37 +366,6 @@ class AudioRecorder(
         }
 
         return (bestWindowStart + HARD_SPLIT_WINDOW_SAMPLES / 2).coerceIn(1, count)
-    }
-
-    private fun analyzeTailState(buffer: FloatArray, tailCount: Int): TailChunkState {
-        if (tailCount <= 0) {
-            return TailChunkState(speechDetected = false, trailingSilenceSamples = 0)
-        }
-        var speechDetected = false
-        var trailingSilence = 0
-        var offset = 0
-        while (offset < tailCount) {
-            val frameLen = minOf(READ_CHUNK_SAMPLES, tailCount - offset)
-            var sumSq = 0.0
-            for (i in offset until offset + frameLen) {
-                val s = buffer[i].toDouble()
-                sumSq += s * s
-            }
-            val rms = sqrt(sumSq / frameLen).toFloat()
-            if (rms >= SPEECH_RMS_THRESHOLD) {
-                speechDetected = true
-            }
-            if (rms < SILENCE_RMS_THRESHOLD) {
-                trailingSilence += frameLen
-            } else {
-                trailingSilence = 0
-            }
-            offset += frameLen
-        }
-        return TailChunkState(
-            speechDetected = speechDetected,
-            trailingSilenceSamples = trailingSilence,
-        )
     }
 
     private fun joinThreadSafely(thread: Thread?) {
@@ -470,6 +450,8 @@ class AudioRecorder(
 
         const val HARD_SPLIT_SECONDS = 32
         const val HARD_SPLIT_SAMPLES = SAMPLE_RATE * HARD_SPLIT_SECONDS
+        const val OVERLAP_SECONDS = 3.0f
+        const val OVERLAP_SAMPLES = (SAMPLE_RATE * OVERLAP_SECONDS).toInt()
         private const val HARD_SPLIT_SEARCH_SECONDS = 3
         private const val HARD_SPLIT_SEARCH_SAMPLES = SAMPLE_RATE * HARD_SPLIT_SEARCH_SECONDS
         private const val HARD_SPLIT_WINDOW_SAMPLES = SAMPLE_RATE / 10 // 100 ms
