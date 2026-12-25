@@ -1,7 +1,10 @@
 package com.coherevoiceime
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -25,6 +28,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import com.coherevoiceime.asr.CohereRecognizerManager
 import com.coherevoiceime.asr.SeamPunctuator
 import com.coherevoiceime.audio.AudioRecorder
@@ -43,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class VoiceImeService : InputMethodService() {
 
@@ -62,8 +67,18 @@ class VoiceImeService : InputMethodService() {
     private var pendingDraftPackageName: String? = null
     private var pendingDraftTimestampMs: Long = 0L
 
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                handleScreenOff()
+            }
+        }
+    }
+
     private var rootView: View? = null
     private lateinit var indicatorDot: View
+    private var indicatorDotDrawable: GradientDrawable? = null
     private lateinit var listeningLabel: TextView
     private lateinit var timerText: TextView
     private lateinit var partStatusPill: TextView
@@ -77,6 +92,19 @@ class VoiceImeService : InputMethodService() {
     private lateinit var backspaceButton: TextView
     private lateinit var clearButton: TextView
     private lateinit var keyboardButton: TextView
+
+    override fun onCreate() {
+        super.onCreate()
+        if (!screenOffReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenOffReceiverRegistered = true
+        }
+    }
 
     override fun onCreateInputView(): View {
         val root = LinearLayout(this).apply {
@@ -131,11 +159,12 @@ class VoiceImeService : InputMethodService() {
             )
         }
 
+        indicatorDotDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(COLOR_LIVE_DOT_IDLE)
+        }
         indicatorDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_LIVE_DOT)
-            }
+            background = indicatorDotDrawable
             layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
                 marginEnd = dp(7)
             }
@@ -364,8 +393,17 @@ class VoiceImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        if (screenOffReceiverRegistered) {
+            try {
+                unregisterReceiver(screenOffReceiver)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered.
+            }
+            screenOffReceiverRegistered = false
+        }
         cancelGraceTimer()
         stopActiveJobsAndRecording(clearDraft = true)
+        MicForegroundService.stop(applicationContext)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -395,6 +433,10 @@ class VoiceImeService : InputMethodService() {
         showListeningState(resetTimer = true)
         updatePartStatusPill(pipeline)
 
+        // Start microphone foreground service while the IME window is visible so Android 14/15
+        // does not silence AudioRecord if the host chat app hides the keyboard during scrolling.
+        MicForegroundService.start(applicationContext)
+
         val started = audioRecorder.startRecording(
             onMicReady = {
                 // Single crisp haptic at the very start of a fresh recording session.
@@ -410,6 +452,7 @@ class VoiceImeService : InputMethodService() {
             },
         )
         if (!started) {
+            MicForegroundService.stop(applicationContext)
             pipeline.cancel()
             activePipeline = null
             showErrorState("Unable to start microphone recording.")
@@ -419,29 +462,59 @@ class VoiceImeService : InputMethodService() {
         startFlowObservers()
     }
 
+    private fun handleScreenOff() {
+        cancelGraceTimer()
+        elapsedObserverJob?.cancel()
+        elapsedObserverJob = null
+        amplitudeObserverJob?.cancel()
+        amplitudeObserverJob = null
+        MicForegroundService.stop(applicationContext)
+
+        if (finishingSession.get()) return
+        val pipeline = activePipeline ?: return
+        if (!audioRecorder.isRecording.value) return
+
+        val savedPackage = activePackageName
+        val tailSamples = audioRecorder.stopRecording()
+        preserveStoppedPipelineDraft(pipeline, savedPackage, tailSamples)
+    }
+
     private fun startGraceTimer() {
         cancelGraceTimer()
         graceTimerJob = serviceScope.launch {
             delay(GRACE_TIMEOUT_MS)
             if (finishingSession.get()) return@launch
             val pipeline = activePipeline ?: return@launch
-            if (!audioRecorder.isRecording.value) return@launch
+            if (!audioRecorder.isRecording.value) {
+                MicForegroundService.stop(applicationContext)
+                return@launch
+            }
 
             val savedPackage = activePackageName
             val tailSamples = audioRecorder.stopRecording()
+            MicForegroundService.stop(applicationContext)
+            preserveStoppedPipelineDraft(pipeline, savedPackage, tailSamples)
+        }
+    }
 
-            val hasPriorChunks = pipeline.enqueuedChunks.get() > 0 || pipeline.transcriptParts.isNotEmpty()
-            val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
-            val shouldTranscribeTail = tailSamples.isNotEmpty() && (
-                !hasPriorChunks ||
-                    (tailDurationSeconds >= MIN_TAIL_SECONDS && AudioRecorder.hasSpeech(tailSamples))
-                )
+    private fun preserveStoppedPipelineDraft(
+        pipeline: ChunkPipeline,
+        savedPackage: String?,
+        tailSamples: FloatArray,
+    ) {
+        val hasPriorChunks = pipeline.enqueuedChunks.get() > 0 || pipeline.transcriptParts.isNotEmpty()
+        val tailDurationSeconds = tailSamples.size.toFloat() / AudioRecorder.SAMPLE_RATE.toFloat()
+        val shouldTranscribeTail = tailSamples.isNotEmpty() && (
+            !hasPriorChunks ||
+                (tailDurationSeconds >= MIN_TAIL_SECONDS && AudioRecorder.hasSpeech(tailSamples))
+            )
 
-            if (shouldTranscribeTail) {
-                pipeline.enqueue(tailSamples)
-            }
-            pipeline.close()
+        if (shouldTranscribeTail) {
+            pipeline.enqueue(tailSamples)
+        }
+        pipeline.close()
 
+        serviceScope.launch {
             try {
                 pipeline.consumerJob?.join()
                 if (pipeline.transcriptParts.isNotEmpty()) {
@@ -563,6 +636,7 @@ class VoiceImeService : InputMethodService() {
 
         val pipeline = activePipeline
         val tailSamples = audioRecorder.stopRecording()
+        MicForegroundService.stop(applicationContext)
 
         if (pipeline == null) {
             finishingSession.set(false)
@@ -649,6 +723,7 @@ class VoiceImeService : InputMethodService() {
         activePipeline = null
         finishingSession.set(false)
         audioRecorder.cancelRecording()
+        MicForegroundService.stop(applicationContext)
         if (clearDraft) {
             clearPendingDraft()
         }
@@ -657,10 +732,16 @@ class VoiceImeService : InputMethodService() {
     private fun showListeningState(resetTimer: Boolean) {
         if (!::listeningLabel.isInitialized) return
         indicatorDot.visibility = View.VISIBLE
-        indicatorDot.background = GradientDrawable().apply {
+        val dotDrawable = indicatorDotDrawable ?: GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(COLOR_LIVE_DOT)
+        }.also {
+            indicatorDotDrawable = it
+            indicatorDot.background = it
         }
+        dotDrawable.setColor(COLOR_LIVE_DOT_IDLE)
+        indicatorDot.scaleX = 0.90f
+        indicatorDot.scaleY = 0.90f
+        indicatorDot.alpha = 0.72f
         listeningLabel.text = "Listening"
         listeningLabel.setTextColor(COLOR_TEXT_PRIMARY)
         timerText.visibility = View.VISIBLE
@@ -706,10 +787,16 @@ class VoiceImeService : InputMethodService() {
     private fun showErrorState(message: String) {
         if (!::listeningLabel.isInitialized) return
         indicatorDot.visibility = View.VISIBLE
-        indicatorDot.background = GradientDrawable().apply {
+        val dotDrawable = indicatorDotDrawable ?: GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(COLOR_WARNING)
+        }.also {
+            indicatorDotDrawable = it
+            indicatorDot.background = it
         }
+        dotDrawable.setColor(COLOR_WARNING)
+        indicatorDot.scaleX = 1f
+        indicatorDot.scaleY = 1f
+        indicatorDot.alpha = 1f
         listeningLabel.text = "Attention"
         listeningLabel.setTextColor(COLOR_WARNING)
         timerText.visibility = View.GONE
@@ -768,7 +855,11 @@ class VoiceImeService : InputMethodService() {
         val clamped = rawLevel.coerceIn(0f, 1f)
         waveformView.pushAmplitude(clamped)
 
-        val dotScale = 0.92f + (clamped * 0.42f)
+        val boosted = sqrt((clamped * 3.5f).coerceIn(0f, 1f))
+        val dotColor = ColorUtils.blendARGB(COLOR_LIVE_DOT_IDLE, COLOR_LIVE_DOT_ACTIVE, boosted)
+        indicatorDotDrawable?.setColor(dotColor)
+        indicatorDot.alpha = 0.72f + (boosted * 0.28f)
+        val dotScale = 0.90f + (boosted * 0.40f)
         indicatorDot.scaleX = dotScale
         indicatorDot.scaleY = dotScale
     }
@@ -859,21 +950,20 @@ class VoiceImeService : InputMethodService() {
     }
 
     /**
-     * Custom 19-bar smooth animated waveform view responding to live microphone amplitude.
+     * Custom 19-bar glowing reactive waveform view responding to live microphone amplitude.
      */
     private class WaveformView(context: Context) : View(context) {
         private val barCount = 19
         private val barLevels = FloatArray(barCount) { MIN_LEVEL }
         private val rect = RectF()
+        private val glowRect = RectF()
         private var phase = 0f
 
-        private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = COLOR_WAVEFORM_ACTIVE
         }
-        private val idlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = COLOR_WAVEFORM_IDLE
         }
 
         fun reset() {
@@ -885,7 +975,7 @@ class VoiceImeService : InputMethodService() {
         }
 
         fun pushAmplitude(amplitude: Float) {
-            val clamped = amplitude.coerceIn(0f, 1f)
+            val boosted = sqrt((amplitude * 3.5f).coerceIn(0f, 1f))
             phase += 0.55f
             val center = (barCount - 1) / 2f
 
@@ -894,7 +984,7 @@ class VoiceImeService : InputMethodService() {
                 // Smooth bell-curve envelope so center bars rise taller than edges
                 val envelope = 1f - (distNorm * distNorm * 0.65f)
                 val wave = 0.72f + 0.28f * sin(phase + i * 0.75f)
-                val target = max(MIN_LEVEL, clamped * envelope * wave)
+                val target = max(MIN_LEVEL, boosted * envelope * wave)
                 // Fast attack, smooth decay
                 val current = barLevels[i]
                 barLevels[i] = if (target > current) {
@@ -918,15 +1008,38 @@ class VoiceImeService : InputMethodService() {
             val startX = (w - totalSpan) / 2f
             val centerY = h / 2f
             val cornerRadius = barWidth / 2f
+            val glowExpand = barWidth * 0.45f
 
             for (i in 0 until barCount) {
                 val level = barLevels[i].coerceIn(MIN_LEVEL, 1f)
+                val t = ((level - MIN_LEVEL) / (1f - MIN_LEVEL)).coerceIn(0f, 1f)
+                val barColor = if (t <= 0.5f) {
+                    ColorUtils.blendARGB(COLOR_WAVEFORM_IDLE, COLOR_WAVEFORM_MID, t * 2f)
+                } else {
+                    ColorUtils.blendARGB(COLOR_WAVEFORM_MID, COLOR_WAVEFORM_PEAK, (t - 0.5f) * 2f)
+                }
+
                 val barHeight = (h * (0.14f + 0.82f * level)).coerceAtLeast(barWidth)
                 val left = startX + i * (barWidth + barSpacing)
                 val top = centerY - barHeight / 2f
                 rect.set(left, top, left + barWidth, top + barHeight)
-                val paint = if (level > 0.14f) activePaint else idlePaint
-                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
+
+                if (t > 0.08f) {
+                    val glowAlpha = (t * 78f).toInt().coerceIn(0, 78)
+                    glowPaint.color = ColorUtils.setAlphaComponent(barColor, glowAlpha)
+                    glowRect.set(
+                        rect.left - glowExpand,
+                        (rect.top - glowExpand).coerceAtLeast(0f),
+                        rect.right + glowExpand,
+                        (rect.bottom + glowExpand).coerceAtMost(h),
+                    )
+                    val glowRadius = (glowRect.width() / 2f).coerceAtLeast(cornerRadius)
+                    canvas.drawRoundRect(glowRect, glowRadius, glowRadius, glowPaint)
+                }
+
+                val barAlpha = (195 + (t * 60f).toInt()).coerceIn(195, 255)
+                barPaint.color = ColorUtils.setAlphaComponent(barColor, barAlpha)
+                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, barPaint)
             }
         }
 
@@ -978,9 +1091,11 @@ class VoiceImeService : InputMethodService() {
         private const val COLOR_CANVAS_RIPPLE = 0x3338BDF8
         private const val COLOR_UTILITY_RIPPLE = 0x2694A3B8
 
-        private const val COLOR_LIVE_DOT = 0xFF2DD4BF.toInt()
-        private const val COLOR_WAVEFORM_ACTIVE = 0xFF38BDF8.toInt()
-        private const val COLOR_WAVEFORM_IDLE = 0xFF334155.toInt()
+        private const val COLOR_LIVE_DOT_IDLE = 0xFF2D6A56.toInt()
+        private const val COLOR_LIVE_DOT_ACTIVE = 0xFF34D399.toInt()
+        private const val COLOR_WAVEFORM_IDLE = 0xFF3D4A5C.toInt()
+        private const val COLOR_WAVEFORM_MID = 0xFF38BDF8.toInt()
+        private const val COLOR_WAVEFORM_PEAK = 0xFF34D399.toInt()
 
         private const val COLOR_PILL_ACTIVE_BG = 0xFF172B4D.toInt()
         private const val COLOR_PILL_ACTIVE_BORDER = 0xFF2563EB.toInt()
