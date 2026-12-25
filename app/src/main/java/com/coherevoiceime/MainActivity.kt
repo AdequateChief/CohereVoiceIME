@@ -20,6 +20,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -78,6 +81,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -85,6 +89,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.coherevoiceime.asr.CohereRecognizerManager
+import com.coherevoiceime.asr.DictationCommandProcessor
 import com.coherevoiceime.asr.ModelAvailability
 import com.coherevoiceime.asr.SeamPunctuator
 import com.coherevoiceime.audio.AudioRecorder
@@ -145,6 +150,10 @@ private fun CohereVoiceSetupScreen() {
     var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var permissionRequestedOnce by remember { mutableStateOf(false) }
+
+    var transcriptMode by remember { mutableStateOf(AppPreferences.getTranscriptMode(context)) }
+    var voiceNewlineEnabled by remember { mutableStateOf(AppPreferences.isVoiceNewlineEnabled(context)) }
+    var newlineStyle by remember { mutableStateOf(AppPreferences.getNewlineStyle(context)) }
 
     var modelAvailability by remember {
         mutableStateOf(CohereRecognizerManager.checkModelAvailability(context))
@@ -236,9 +245,13 @@ private fun CohereVoiceSetupScreen() {
                         val partText = output.text.trim()
                         if (partText.isNotEmpty()) {
                             pipeline.transcriptParts.add(partText)
-                            transcript = SeamPunctuator.stitch(
+                            val stitched = SeamPunctuator.stitch(
                                 context.applicationContext,
                                 pipeline.transcriptParts.toList(),
+                            )
+                            transcript = DictationCommandProcessor.process(
+                                context.applicationContext,
+                                stitched,
                             )
                         }
                         completedParts = pipeline.completedChunks.incrementAndGet()
@@ -314,10 +327,14 @@ private fun CohereVoiceSetupScreen() {
                     context.applicationContext,
                     pipeline.transcriptParts.toList(),
                 )
-                transcript = stitched
+                val processed = DictationCommandProcessor.process(
+                    context.applicationContext,
+                    stitched,
+                )
+                transcript = processed
                 latencyMs = pipeline.totalLatencyMs
                 errorMessage = when {
-                    stitched.isNotBlank() -> null
+                    processed.isNotBlank() -> null
                     pipeline.lastError != null -> pipeline.lastError?.message ?: "Transcription failed."
                     else -> "No speech detected."
                 }
@@ -348,13 +365,16 @@ private fun CohereVoiceSetupScreen() {
         }
     }
 
-    // Sync permission state on resume and ensure mic is released if the screen stops.
+    // Sync permission & preference state on resume and ensure mic is released if the screen stops.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasMicPermission = hasRecordAudioPermission(context)
                     hasOverlayPermission = Settings.canDrawOverlays(context)
+                    transcriptMode = AppPreferences.getTranscriptMode(context)
+                    voiceNewlineEnabled = AppPreferences.isVoiceNewlineEnabled(context)
+                    newlineStyle = AppPreferences.getNewlineStyle(context)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (audioRecorder.isRecording.value) {
@@ -427,6 +447,25 @@ private fun CohereVoiceSetupScreen() {
                 },
             )
 
+            // Dictation Settings Card
+            DictationSettingsCard(
+                transcriptMode = transcriptMode,
+                onSelectTranscriptMode = { mode ->
+                    transcriptMode = mode
+                    AppPreferences.setTranscriptMode(context, mode)
+                },
+                voiceNewlineEnabled = voiceNewlineEnabled,
+                onToggleVoiceNewline = { enabled ->
+                    voiceNewlineEnabled = enabled
+                    AppPreferences.setVoiceNewlineEnabled(context, enabled)
+                },
+                newlineStyle = newlineStyle,
+                onSelectNewlineStyle = { style ->
+                    newlineStyle = style
+                    AppPreferences.setNewlineStyle(context, style)
+                },
+            )
+
             // Tap-to-Talk Test Card
             TapToTalkCard(
                 enabled = hasMicPermission && modelAvailability.isReady && !isTranscribing,
@@ -460,6 +499,7 @@ private fun CohereVoiceSetupScreen() {
             // Transcript & Latency Card
             TranscriptCard(
                 transcript = transcript,
+                transcriptMode = transcriptMode,
                 latencyMs = latencyMs,
                 errorMessage = errorMessage,
                 isTranscribing = isTranscribing,
@@ -903,12 +943,200 @@ private fun TapToTalkCard(
 }
 
 @Composable
+private fun DictationSettingsCard(
+    transcriptMode: TranscriptMode,
+    onSelectTranscriptMode: (TranscriptMode) -> Unit,
+    voiceNewlineEnabled: Boolean,
+    onToggleVoiceNewline: (Boolean) -> Unit,
+    newlineStyle: NewlineStyle,
+    onSelectNewlineStyle: (NewlineStyle) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = "Dictation Settings",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            // Transcript Mode selector (Clean vs Verbatim)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Transcript Mode",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                SegmentedOptionRow(
+                    leftLabel = "Clean",
+                    rightLabel = "Verbatim",
+                    isLeftSelected = transcriptMode == TranscriptMode.CLEAN,
+                    onSelectLeft = { onSelectTranscriptMode(TranscriptMode.CLEAN) },
+                    onSelectRight = { onSelectTranscriptMode(TranscriptMode.VERBATIM) },
+                )
+                Text(
+                    text = if (transcriptMode == TranscriptMode.CLEAN) {
+                        "Removes filler words and smooths phrasing."
+                    } else {
+                        "Transcribes every spoken word literally."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+
+            // Voice Newline toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                ) {
+                    Text(
+                        text = "Voice Newline",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "Say \"new line\" or \"new paragraph\" to insert breaks",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = voiceNewlineEnabled,
+                    onCheckedChange = onToggleVoiceNewline,
+                )
+            }
+
+            // Newline Style selector (visible when Voice Newline is enabled)
+            if (voiceNewlineEnabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Newline Style",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    SegmentedOptionRow(
+                        leftLabel = "Double (¶)",
+                        rightLabel = "Single (↵)",
+                        isLeftSelected = newlineStyle == NewlineStyle.DOUBLE,
+                        onSelectLeft = { onSelectNewlineStyle(NewlineStyle.DOUBLE) },
+                        onSelectRight = { onSelectNewlineStyle(NewlineStyle.SINGLE) },
+                    )
+                    Text(
+                        text = "\"New paragraph\" always inserts a double break.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentedOptionRow(
+    leftLabel: String,
+    rightLabel: String,
+    isLeftSelected: Boolean,
+    onSelectLeft: () -> Unit,
+    onSelectRight: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        SegmentedOptionPill(
+            label = leftLabel,
+            selected = isLeftSelected,
+            onClick = onSelectLeft,
+            modifier = Modifier.weight(1f),
+        )
+        SegmentedOptionPill(
+            label = rightLabel,
+            selected = !isLeftSelected,
+            onClick = onSelectRight,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun SegmentedOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        animationSpec = tween(durationMillis = 150),
+        label = "segmentBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+        animationSpec = tween(durationMillis = 150),
+        label = "segmentBorder",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "segmentText",
+    )
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(9.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp, horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = textColor,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
 private fun TranscriptCard(
     transcript: String,
+    transcriptMode: TranscriptMode,
     latencyMs: Long?,
     errorMessage: String?,
     isTranscribing: Boolean,
 ) {
+    val modeLabel = if (transcriptMode == TranscriptMode.CLEAN) "clean" else "verbatim"
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -964,7 +1192,7 @@ private fun TranscriptCard(
                     text = when {
                         isTranscribing -> "Running on-device inference..."
                         transcript.isNotBlank() -> transcript
-                        else -> "Your clean transcript will appear here after tapping Stop."
+                        else -> "Your $modeLabel transcript will appear here after tapping Stop."
                     },
                     style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
                     color = if (transcript.isNotBlank() && !isTranscribing) {

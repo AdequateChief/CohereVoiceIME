@@ -31,6 +31,7 @@ import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import com.coherevoiceime.asr.CohereRecognizerManager
+import com.coherevoiceime.asr.DictationCommandProcessor
 import com.coherevoiceime.asr.SeamPunctuator
 import com.coherevoiceime.audio.AudioRecorder
 import kotlinx.coroutines.CoroutineScope
@@ -802,8 +803,9 @@ class VoiceImeService : InputMethodService() {
             try {
                 pipeline.consumerJob?.join()
                 val stitched = SeamPunctuator.stitch(applicationContext, pipeline.transcriptParts)
-                if (stitched.isNotEmpty()) {
-                    readyStitched = stitched
+                val processed = DictationCommandProcessor.process(applicationContext, stitched)
+                if (processed.isNotEmpty()) {
+                    readyStitched = processed
                 }
             } finally {
                 if (activePipeline === pipeline) {
@@ -905,8 +907,9 @@ class VoiceImeService : InputMethodService() {
             try {
                 pipeline.consumerJob?.join()
                 val stitched = SeamPunctuator.stitch(applicationContext, pipeline.transcriptParts)
-                if (stitched.isNotEmpty()) {
-                    val committed = commitWithSmartLeadingSpace(stitched)
+                val processed = DictationCommandProcessor.process(applicationContext, stitched)
+                if (processed.isNotEmpty()) {
+                    val committed = commitWithSmartLeadingSpace(processed)
                     if (committed) {
                         returnToPreviousIme()
                     } else if (pipeline.transcriptParts.isNotEmpty()) {
@@ -933,6 +936,9 @@ class VoiceImeService : InputMethodService() {
 
     private fun commitWithSmartLeadingSpace(transcript: String): Boolean {
         val ic = currentInputConnection ?: return false
+        if (transcript.startsWith('\n')) {
+            return ic.commitText(transcript, 1)
+        }
         val before = ic.getTextBeforeCursor(1, 0)
         val needsLeadingSpace = !before.isNullOrEmpty() && run {
             val prevChar = before[before.length - 1]

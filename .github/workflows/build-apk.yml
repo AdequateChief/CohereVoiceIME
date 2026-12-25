@@ -76,8 +76,8 @@ jobs:
           done
           ls -lh app/src/main/assets/cohere-nano/ app/src/main/assets/punct-en/
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Run Unit Tests & Build Debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace
 
       - name: Prepare and verify APK artifact
         run: |
@@ -104,5 +104,5 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest CohereVoiceIME-debug.apk \
-            --title "CohereVoiceIME v1.8 (Debug APK)" \
-            --notes "CohereVoiceIME v1.8 — 100% offline Android voice IME powered by official k2-fsa Cohere Transcribe 2.0 Nano (int8, \`<|clean|>\` mode) + English \`OnlinePunctuation\` seam stitcher + \`k2-fsa/sherpa-onnx\` \`master\` (\`${{ env.SHERPA_ONNX_SHORT_SHA }}\`, commit \`${{ env.SHERPA_ONNX_SHA }}\`, \`arm64-v8a\`). Highlights: fixes scrolled-away floating orb \`✓ Finish\` auto-insert bug (removed premature \`requestShowSelf(0)\` so finishing while scrolled away stays in calm emerald \`✓\` / \`Tap text box\` ready state until you tap back into an editable text field, verifies live editable \`InputConnection\` before committing with an 80ms retry so transcripts are never lost); 3.0s audio-overlap stitching + Cohere-native overlap word-merge & \`OnlinePunctuation\` fallback; compact draggable glowing floating orb; 45-second silence timer; screen-off safety stop; and persistent debug signing keystore for seamless one-tap upgrades over v1.7. Zero internet permission."
+            --title "CohereVoiceIME v1.9 (Debug APK)" \
+            --notes "CohereVoiceIME v1.9 — 100% offline Android voice IME powered by official k2-fsa Cohere Transcribe 2.0 Nano (int8, per-stream \`<|clean|>\` / \`<|verbatim|>\` modes) + English \`OnlinePunctuation\` seam stitcher + \`k2-fsa/sherpa-onnx\` \`master\` (\`${{ env.SHERPA_ONNX_SHORT_SHA }}\`, commit \`${{ env.SHERPA_ONNX_SHA }}\`, \`arm64-v8a\`). Highlights: new in-app Dictation Settings card (switch between Clean and Verbatim transcript modes with zero model reload, toggle Voice Newline commands on/off, and choose Double \`¶\` or Single \`↵\` break style); Balanced Tier 1+2 voice newline commands (\`\"new line\"\` / \`\"newline\"\` / \`\"new paragraph\"\`) with negative-context prose guards and newline-aware smart leading-space commit; 3.0s audio-overlap stitching + Cohere-native overlap word-merge & \`OnlinePunctuation\` fallback; compact draggable glowing floating orb; 45-second silence timer; screen-off safety stop; and persistent debug signing keystore for seamless one-tap upgrades over v1.8. Zero internet permission."

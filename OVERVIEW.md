@@ -6,7 +6,7 @@
 
 ## 1. Project Summary & Non-Negotiable Invariants
 
-**CohereVoiceIME** (`com.coherevoiceime`, `minSdk = 26`, `targetSdk = 35`, `arm64-v8a`, current `v1.8` / `versionCode = 9`) is a **100% offline Android voice Input Method Editor (IME)** built for Pixel devices. It registers as a voice IME (`android:imeSubtypeMode="voice"` in `app/src/main/res/xml/method.xml`) so **FUTO Keyboard** (or any keyboard supporting Android voice IME switching) invokes it natively via its mic key.
+**CohereVoiceIME** (`com.coherevoiceime`, `minSdk = 26`, `targetSdk = 35`, `arm64-v8a`, current `v1.9` / `versionCode = 10`) is a **100% offline Android voice Input Method Editor (IME)** built for Pixel devices. It registers as a voice IME (`android:imeSubtypeMode="voice"` in `app/src/main/res/xml/method.xml`) so **FUTO Keyboard** (or any keyboard supporting Android voice IME switching) invokes it natively via its mic key.
 
 ### Privacy Invariants (Strict)
 - **NEVER** add `android.permission.INTERNET` or `android.permission.ACCESS_NETWORK_STATE`. All models are bundled in APK assets and run strictly on-device.
@@ -77,7 +77,7 @@
 
 ---
 
-## 4. Version History (`v1.0` – `v1.8`)
+## 4. Version History (`v1.0` – `v1.9`)
 
 | Version | Highlights |
 |---|---|
@@ -90,6 +90,7 @@
 | **v1.6** | Replaced full-width bar with compact draggable ~64dp glowing floating orb (right-edge docked) + 45s **silence-only** grace timer. |
 | **v1.7** | 3.0s audio-overlap carry on soft/hard splits, `SeamPunctuator` overlap word-merge + normalized `OnlinePunctuation` fallback, orb `Finishing…` / ready state. |
 | **v1.8** | Fixed scrolled-away orb `✓ Finish` auto-insert bug: removed premature `requestShowSelf(0)`, added calm emerald `✓` / `Tap text box` ready state, verified live editable `InputConnection` before committing with 80ms retry. |
+| **v1.9** | Added in-app Dictation Settings (`MainActivity` + `AppPreferences`): per-stream Clean vs. Verbatim transcript mode selector (`<|clean|>` / `<|verbatim|>`), Balanced Tier 1+2 voice newline commands (`"new line"` / `"new paragraph"` with Double `¶` or Single `↵` style), and newline-aware smart leading-space commit. |
 
 ---
 

@@ -3,6 +3,7 @@ package com.coherevoiceime.asr
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.coherevoiceime.AppPreferences
 import com.coherevoiceime.audio.AudioRecorder
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineCohereTranscribeModelConfig
@@ -232,6 +233,8 @@ object CohereRecognizerManager {
             ),
         )
 
+        val transcriptMode = AppPreferences.getTranscriptMode(context)
+
         return inferenceMutex.withLock {
             withContext(Dispatchers.Default) {
                 try {
@@ -245,7 +248,7 @@ object CohereRecognizerManager {
                             )
                         activeRecognizer.createStream().use { stream ->
                             stream.setOption("language", "en")
-                            stream.setOption("transcript_mode", "clean")
+                            stream.setOption("transcript_mode", transcriptMode.optionValue)
                             stream.acceptWaveform(samples, AudioRecorder.SAMPLE_RATE)
                             activeRecognizer.decode(stream)
                             decodedText = activeRecognizer.getResult(stream).text.trim()
